@@ -678,10 +678,14 @@ class DataHub:
             self.warnings.append("未安装 AKShare：A股横截面、融资余额、中国10Y、BOJ等数据将缺失。")
             return
         start = (datetime.now().date() - timedelta(days=self.history_days * 2)).strftime("%Y%m%d")
-        df = self._call_with_retry(
-            "AKShare bond_zh_us_rate",
-            lambda: ak.bond_zh_us_rate(start_date=start),
-        )
+        if os.getenv("ASHARE_ENABLE_EASTMONEY", "0") != "1":
+            self.warnings.append("Eastmoney disabled: legacy China bond yield skipped.")
+            return
+        fn = getattr(ak, "bond_zh_us_yield_em", None) or getattr(ak, "bond_zh_us_rate", None)
+        if fn is None:
+            self.warnings.append("China bond yield interface unavailable")
+            return
+        df = self._call_with_retry("AKShare bond yield", lambda: fn(start_date=start))
         if df is None or df.empty:
             return
         try:
@@ -752,19 +756,18 @@ class DataHub:
 
         for key, symbol in AK_INDEX_SYMBOLS.items():
             success = key in self.series and len(self.series[key].values) > 0
-            if ak is not None:
-                df = self._call_with_retry(
-                    f"AKShare stock_zh_index_daily_em {key}({symbol})",
-                    lambda sym=symbol: ak.stock_zh_index_daily_em(symbol=sym),
-                )
+            if ak is not None and os.getenv("ASHARE_ENABLE_EASTMONEY", "0") == "1":
+                primary = getattr(ak, "index_zh_daily_em", None) or getattr(ak, "stock_zh_index_daily_em", None)
+                fallback = getattr(ak, "index_zh_hist_em", None) or getattr(ak, "index_zh_a_hist", None)
+                df = self._call_with_retry(f"AKShare index daily {key}({symbol})", lambda sym=symbol: primary(symbol=sym)) if primary else None
                 success = ingest(
                     key, df, f"AKShare:stock_zh_index_daily_em({symbol})", prefer_new=True
                 ) or success
-                if (df is None or df.empty) and hasattr(ak, "index_zh_a_hist"):
+                if (df is None or df.empty) and fallback is not None:
                     plain = AK_INDEX_FALLBACK_SYMBOLS[key]
                     df2 = self._call_with_retry(
                         f"AKShare index_zh_a_hist {key}({plain})",
-                        lambda sym=plain: ak.index_zh_a_hist(
+                        lambda sym=plain: fallback(
                             symbol=sym,
                             period="daily",
                             start_date=start_date.strftime("%Y%m%d"),
@@ -812,13 +815,18 @@ class DataHub:
             return
         try:
             source = None
+            if os.getenv("ASHARE_ENABLE_EASTMONEY", "0") != "1":
+                self.warnings.append("Legacy cross-section skipped; no verified event timestamp.")
+                return
             df = self._call_with_retry("AKShare stock_zh_a_spot_em", lambda: ak.stock_zh_a_spot_em())
             if df is not None and not df.empty:
                 source = "AKShare:stock_zh_a_spot_em"
-            elif hasattr(ak, "stock_zh_a_spot"):
-                df = self._call_with_retry("AKShare stock_zh_a_spot", lambda: ak.stock_zh_a_spot())
-                if df is not None and not df.empty:
-                    source = "AKShare:stock_zh_a_spot"
+            else:
+                sina_spot = getattr(ak, "stock_zh_a_spot_sina", None) or getattr(ak, "stock_zh_a_spot", None)
+                if sina_spot:
+                    df = self._call_with_retry("AKShare Sina spot", sina_spot)
+                    if df is not None and not df.empty:
+                        source = "AKShare:Sina spot"
             if df is None or df.empty:
                 self.warnings.append("A股实时横截面为空。")
                 return
@@ -1984,6 +1992,7 @@ def main():
         except (AttributeError, OSError):
             pass
     p = argparse.ArgumentParser(description="A股多因子外部风险评分引擎")
+    p.add_argument("--regime-only", action="store_true", help="Only run current market regime research module")
     p.add_argument("--history-days", type=int, default=DEFAULT_HISTORY_DAYS)
     p.add_argument("--no-live", action="store_true", help="不联网，只使用手工/本地数据")
     p.add_argument("--make-manual-template", action="store_true")
@@ -1999,7 +2008,9 @@ def main():
     # V2 is the experimental market exposure controller; legacy score is diagnostic only.
     from market_regime_v2 import evaluate as evaluate_market_regime
     evaluate_market_regime(no_live=args.no_live)
-    print('\\nLegacy external risk score follows; NOT a market entry authorization.')
+    if args.regime_only:
+        return
+    print('\nLegacy external risk score follows; NOT a market entry authorization.')
     run(args.history_days, args.no_live)
 
 if __name__ == "__main__":

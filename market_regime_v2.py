@@ -4,10 +4,10 @@ Research-only market exposure ceiling; NOT an order signal.
 """
 from __future__ import annotations
 import argparse
+import os
 import json
 import math
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -117,23 +117,115 @@ def minute_quote(raw, day, now, mode):
     return {"price": price, "quote_at": stamp.isoformat()}
 
 
-def fetch_index(key, symbol, mode, day, last, cal):
+def first_valid(candidates, validate, attempts):
+    for name, fetch in candidates:
+        try:
+            value = validate(fetch())
+            attempts.append({"source": name, "status": "OK"})
+            return value, name
+        except Exception as exc:
+            attempts.append({"source": name, "status": "FAILED", "reason": str(exc)[:500]})
+    raise ValueError("all independent candidates failed")
+
+
+def bao_daily(symbol, start, last):
+    import baostock as bs
+    login = bs.login()
+    if login.error_code != "0":
+        raise RuntimeError(login.error_msg)
+    try:
+        fields = "date,open,high,low,close,amount"
+        result = bs.query_history_k_data_plus("sh."+symbol, fields,
+                    start_date=start.strftime("%Y-%m-%d"),
+                    end_date=last.strftime("%Y-%m-%d"), frequency="d", adjustflag="3")
+        if result.error_code != "0":
+            raise RuntimeError(result.error_msg)
+        rows = []
+        while result.error_code == "0" and result.next():
+            rows.append(result.get_row_data())
+        if result.error_code != "0":
+            raise RuntimeError(result.error_msg)
+        return pd.DataFrame(rows, columns=fields.split(","))
+    finally:
+        bs.logout()
+
+
+def sina_daily(symbol):
     import akshare as ak
-    start = (last - pd.Timedelta(days=3650)).strftime("%Y%m%d")
-    daily_fn = getattr(ak, "index_zh_hist_em", None) or getattr(ak, "index_zh_a_hist", None)
-    if daily_fn is None:
-        raise RuntimeError("AKShare daily index endpoint unavailable")
-    raw = daily_fn(symbol=symbol, period="daily", start_date=start, end_date=last.strftime("%Y%m%d"))
-    history = normalize_daily(raw).loc[:last]
-    d = validate_history(history, cal, last)
+    fn = getattr(ak, "index_zh_daily_sina", None) or getattr(ak, "stock_zh_index_daily", None)
+    if fn is None:
+        raise RuntimeError("Sina daily endpoint not installed")
+    return fn(symbol="sh"+symbol)
+
+
+def yahoo_daily(symbol, start, last):
+    import yfinance as yf
+    raw = yf.download(symbol+".SS", start=start.strftime("%Y-%m-%d"),
+                      end=(last+pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+                      auto_adjust=False, progress=False, threads=False, timeout=15)
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+    raw = raw.rename_axis("date").reset_index()
+    raw.columns = [str(c).lower() for c in raw.columns]
+    if "date" in raw and getattr(raw["date"].dt, "tz", None) is not None:
+        raw["date"] = raw["date"].dt.tz_localize(None)
+    return raw
+
+
+def em_daily(symbol, start, last):
+    import akshare as ak
+    fn = getattr(ak, "index_zh_hist_em", None) or getattr(ak, "index_zh_a_hist", None)
+    if fn is None:
+        raise RuntimeError("EM daily endpoint unavailable")
+    return fn(symbol=symbol, period="daily", start_date=start.strftime("%Y%m%d"), end_date=last.strftime("%Y%m%d"))
+
+
+def sina_minute(symbol):
+    import akshare as ak
+    fn = getattr(ak, "stock_zh_a_minute", None)
+    if fn is None:
+        raise RuntimeError("Sina minute endpoint unavailable")
+    return fn(symbol="sh"+symbol, period="1", adjust="").rename(columns={"day":"时间", "close":"收盘", "datetime":"时间"})
+
+
+def em_minute(symbol, day):
+    import akshare as ak
+    fn = getattr(ak, "index_zh_hist_min_em", None) or getattr(ak, "index_zh_a_hist_min_em", None)
+    if fn is None:
+        raise RuntimeError("EM minute endpoint unavailable")
+    date = day.strftime("%Y-%m-%d")
+    return fn(symbol=symbol, period="1", start_date=date+" 09:30:00", end_date=date+" 15:00:00")
+
+
+def fetch_index(key, symbol, mode, day, last, cal, diagnostics, enable_em=False):
+    start = last - pd.Timedelta(days=3650)
+    daily_attempts = diagnostics.setdefault("daily", [])
+    minute_attempts = diagnostics.setdefault("minute", [])
+    def prepare(raw, activity):
+        # Volume and turnover are different measures. Never splice the series.
+        if activity == "volume":
+            raw = raw.drop(columns=["amount", "成交额"], errors="ignore").rename(columns={"volume": "amount", "成交量": "成交额"})
+        history = normalize_daily(raw).loc[:last]
+        d = validate_history(history, cal, last)
+        return history, d
+    candidates = [
+        ("BaoStock:turnover", lambda: prepare(bao_daily(symbol,start,last), "turnover")),
+        ("Sina:volume_proxy", lambda: prepare(sina_daily(symbol), "volume")),
+        ("Yahoo:volume_proxy", lambda: prepare(yahoo_daily(symbol,start,last), "volume")),
+    ]
+    if enable_em:
+        candidates.append(("Eastmoney:turnover", lambda: prepare(em_daily(symbol,start,last), "turnover")))
+    (history,d), daily_source = first_valid(candidates, lambda v:v, daily_attempts)
+    diagnostics["daily_source"] = daily_source
+    diagnostics["activity_kind"] = "volume_proxy" if "volume_proxy" in daily_source else "turnover"
     quote = None
     if mode in {"INTRADAY", "MIDDAY", "CLOSE_PENDING"}:
-        minute_fn = getattr(ak, "index_zh_hist_min_em", None) or getattr(ak, "index_zh_a_hist_min_em", None)
-        if minute_fn is None:
-            raise RuntimeError("AKShare minute index endpoint unavailable")
-        date = day.strftime("%Y-%m-%d")
-        raw_min = minute_fn(symbol=symbol, period="1", start_date=date+" 09:30:00", end_date=date+" 15:00:00")
-        quote = minute_quote(raw_min, day, now_cn(), mode)
+        candidates = [("Sina:minute", lambda: sina_minute(symbol))]
+        if enable_em:
+            candidates.append(("Eastmoney:minute", lambda: em_minute(symbol,day)))
+        quote, minute_source = first_valid(candidates, lambda raw: minute_quote(raw, day, now_cn(), mode), minute_attempts)
+        diagnostics["minute_source"] = minute_source
+        quote["source"] = minute_source
     return d, quote, monthly_context(history, quote, last, day, cal)
 
 
@@ -273,7 +365,7 @@ def classify(f):
 
 def evaluate(no_live=False):
     started = now_cn()
-    report = {"engine_version": "2.1-experimental", "research_only": True,
+    report = {"engine_version": "2.2-experimental", "research_only": True,
               "started_at": started.isoformat(), "market_regime": "DATA_FREEZE",
               "market_position_cap_pct": None, "allow_new_position": False,
               "market_allows_new_risk": False, "data_quality": "UNVERIFIED",
@@ -285,19 +377,28 @@ def evaluate(no_live=False):
         cal = xcals.get_calendar("XSHG")
         mode, day, last = session_context(started, cal)
         report.update(mode=mode, expected_completed_session=str(last.date()), local_date=str(day.date()))
+        diagnostics = {}
+        report["source_diagnostics"] = diagnostics
+        enable_em = os.getenv("ASHARE_ENABLE_EASTMONEY", "0") == "1"
+        report["eastmoney_enabled"] = enable_em
         def task(item):
             key, symbol = item
             t = time.monotonic()
             try:
-                d, q, monthly = fetch_index(key, symbol, mode, day, last, cal)
+                diagnostics[key] = {}
+                d, q, monthly = fetch_index(key, symbol, mode, day, last, cal, diagnostics[key], enable_em)
                 v = index_features(d, q)
                 v['monthly_macd'] = monthly
+                v['daily_source'] = diagnostics[key]['daily_source']
+                v['activity_kind'] = diagnostics[key]['activity_kind']
+                v['minute_source'] = diagnostics[key].get('minute_source')
                 return key, v, None, round(time.monotonic()-t, 3)
             except Exception as exc:
                 return key, None, str(exc), round(time.monotonic()-t, 3)
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            rows = list(pool.map(task, SYMBOLS.items()))
+        # BaoStock's connection is global; avoid concurrent login/query/logout.
+        rows = [task(item) for item in SYMBOLS.items()]
         report["fetch_seconds"] = {key: elapsed for key, _, _, elapsed in rows}
+        report["index_features"] = {key: v for key, v, _, _ in rows if v is not None}
         errors = {key: error for key, _, error, _ in rows if error is not None}
         if errors:
             report["errors"] = errors
@@ -340,7 +441,7 @@ def evaluate(no_live=False):
     report["calculated_at"] = now_cn().isoformat()
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    print("\n=== Market Regime V2.1 (experimental; index-only risk ceiling) ===")
+    print("\n=== Market Regime V2.2 (experimental; index-only risk ceiling) ===")
     print(json.dumps({k:v for k,v in report.items() if k != "index_features"}, ensure_ascii=False, indent=2))
     print(f"Full details: {OUT}")
     return report
@@ -374,6 +475,11 @@ def self_test():
         ({"broken":True}, "FAILED_PAUSE"),
         ({"delta":-2}, "SYSTEMIC_SHOCK")]:
         assert classify({k:fake(**kwargs) for k in SYMBOLS})["market_regime"] == expected
+    attempts = []
+    def fail():
+        raise ValueError("provider unavailable")
+    assert first_valid([("bad", fail), ("good", lambda: 42)], lambda x: x, attempts) == (42, "good")
+    assert [a["status"] for a in attempts] == ["FAILED", "OK"]
     # Exercise actual setup computation with synthetic, completed bars.
     idx = pd.bdate_range("2024-01-01", periods=81)
     close = np.r_[np.linspace(95,100,66), np.linspace(100,110,12), [110.1,109.9,110.0]]

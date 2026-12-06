@@ -527,6 +527,7 @@ def replay_history(histories, cal, last, count=20):
                 f[key] = v
                 row[key+"_close"] = v["price"]
                 row[key+"_change_pct"] = v["change_pct"]
+                row[key+"_atr14"] = v["atr14_previous"]
             result = apply_position_limits(classify(f), f)
             old = apply_position_limits(classify(f, legacy=True), f)
             row.update(legacy_state=old["market_regime"], legacy_cap_pct=old["market_position_cap_pct"],
@@ -549,6 +550,34 @@ def replay_history(histories, cal, last, count=20):
             row["state_changed"] = row["market_regime"] != prev["market_regime"]
         rows.append(row)
     return rows
+
+
+def compare_warning_models(rows, horizon=5):
+    """Research diagnostic on fixed thresholds; no parameter search.
+    Event: at least two indices reach a closing decline of 2 prior ATR within
+    the next five complete sessions. Repeated days are not independent events.
+    """
+    warning={"PAUSE_UNRESOLVED","EARLY_EXHAUSTION_WATCH","REBOUND_EXHAUSTION_WARNING","SOFT_EXHAUSTION_WATCH"}
+    observed=[]
+    for i,row in enumerate(rows):
+        future=rows[i+1:i+1+horizon]
+        if len(future)!=horizon or any(x.get("market_regime")=="DATA_FREEZE" for x in [row,*future]):
+            continue
+        try:
+            drops=sum(min(x[key+"_close"] for x in future)<=row[key+"_close"]-2*row[key+"_atr14"] for key in SYMBOLS)
+            observed.append((drops>=2,row))
+        except (KeyError,TypeError):
+            continue
+    results=[]
+    for label,state_col,cap_col in (("V2.3","legacy_state","legacy_cap_pct"),("V2.4","market_regime","market_position_cap_pct")):
+        valid=[(event,row) for event,row in observed if row.get(state_col) is not None]
+        tp=sum(event and row[state_col] in warning for event,row in valid)
+        alerts=sum(row[state_col] in warning for event,row in valid)
+        events=sum(event for event,row in valid)
+        results.append({"模型":label,"有效观察日":len(valid),"未来风险日":events,"预警日":alerts,"正确预警日":tp,
+            "预警命中率":tp/alerts if alerts else None,"风险日召回率":tp/events if events else None,
+            "误报日":alerts-tp,"平均研究上限%":sum(row[cap_col] for _,row in valid)/len(valid) if valid else None})
+    return results
 
 
 INDEX_CN = {"SSE":"上证指数", "CSI300":"沪深300", "CSI1000":"中证1000"}
@@ -650,13 +679,13 @@ def report_tables(report):
     return [("01 市场环境摘要",summary),("02 核心指数行情及均线",pd.DataFrame(index_rows)),("03 趋势四票及下跌判定",pd.DataFrame(trend_rows)),
             ("04 月线MACD",pd.DataFrame(monthly_rows)),("05 反弹衰竭与良性整理",pd.DataFrame(setup_rows)),("06 整理各条件真假",pd.DataFrame(check_rows)),("06B 多窗口衰竭证据",pd.DataFrame(soft_rows)),
             ("07 支撑、压力与破位",pd.DataFrame(break_rows)),("08 决策变量",inputs),("09 决策路径（首条满足生效）",decision),
-            ("10 战略仓位变量",caps),("11 最近20个完整交易日回放",replay),("12 数据来源与耗时",pd.DataFrame(source_rows)),
+            ("10 战略仓位变量",caps),("11 最近20个完整交易日回放",replay),("11B 近120日固定规则对照（未来5日两指数跌2ATR；非收益回测）",pd.DataFrame(report.get("warning_validation",[]))),("12 数据来源与耗时",pd.DataFrame(source_rows)),
             ("13 计算公式与参数",pd.DataFrame(formula,columns=["指标","计算规则"])),("14 完整市场状态规则",rules),("15 数据异常与限制",errors)]
 
 
 def calculation_source():
     return "\n\n".join(inspect.getsource(fn) for fn in
-        (session_context, validate_history, minute_quote, atr, setup, exhaustion_evidence, index_features, monthly_context, classify, apply_position_limits, replay_history, evaluate))
+        (session_context, validate_history, minute_quote, atr, setup, exhaustion_evidence, index_features, monthly_context, classify, apply_position_limits, replay_history, compare_warning_models, evaluate))
 
 
 def write_structured_report(report):
@@ -674,6 +703,8 @@ def write_structured_report(report):
     path=OUT.with_name("market_regime_report.html")
     path.write_text("".join(parts),encoding="utf-8")
     pd.DataFrame(report.get("history_replay",[])).to_csv(OUT.with_name("market_regime_replay_20d.csv"),index=False,encoding="utf-8-sig")
+    pd.DataFrame(report.get("validation_history",[])).to_csv(OUT.with_name("market_regime_validation_120d.csv"),index=False,encoding="utf-8-sig")
+    pd.DataFrame(report.get("warning_validation",[])).to_csv(OUT.with_name("market_regime_warning_comparison.csv"),index=False,encoding="utf-8-sig")
     OUT.with_name("market_regime_calculation_source.py.txt").write_text(source,encoding="utf-8")
     print("结构化报告:",path)
 
@@ -751,9 +782,13 @@ def evaluate(no_live=False):
         report["reasons"].append(str(exc))
     report["calculated_at"] = now_cn().isoformat()
     report["history_replay"] = []
+    report["warning_validation"] = []
     if cal is not None and last is not None:
         try:
-            report["history_replay"] = replay_history(histories, cal, last)
+            history_rows = replay_history(histories, cal, last, count=120)
+            report["history_replay"] = history_rows[-20:]
+            report["warning_validation"] = compare_warning_models(history_rows)
+            report["validation_history"] = history_rows
         except Exception as exc:
             report["history_replay_error"] = str(exc)
     report["replay_note"] = "Current-vintage daily reconstruction, no intraday or actual historical orders."
@@ -823,6 +858,7 @@ def self_test():
     heavy.loc[idx[-3:],"amount"] = 150.
     heavy.loc[idx[-3:],"high"] = heavy.loc[idx[-3:],"close"]+1.5
     assert setup(heavy)["distribution"]
+    assert exhaustion_evidence(heavy)["warning"]
     assert index_features(quiet, {"price":105., "quote_at":"2024-06-03T10:00:00+08:00"})["prior_pause_break"]
     # Replay test: complete synthetic sessions, no use of later dates, same live rules.
     dates = pd.DatetimeIndex(cal.sessions_in_range(pd.Timestamp("2018-01-02"), pd.Timestamp("2024-06-03"))).tz_localize(None).normalize()
@@ -840,6 +876,8 @@ def self_test():
         h.loc[dates[-1],["open","high","low","close"]]=[1000,1001,999,1000]
     assert replay_history(histories,cal,dates[-2])[-1]==earlier
     assert rows[-1]["cap_change_pp"] is not None
+    assert len(compare_warning_models(rows))==2
+    assert all(x["有效观察日"]==15 for x in compare_warning_models(rows))
     tables=report_tables(dict(apply_position_limits(classify(f),f),index_features=f,history_replay=rows))
     assert any(title.startswith("11 ") and len(table)==20 for title,table in tables)
     assert "def replay_history(" in calculation_source()

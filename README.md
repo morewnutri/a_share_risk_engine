@@ -1,3 +1,16 @@
+# V2.2.1 计算规则与决策审计
+
+每次正常运行自动打印中文计算规则、逐指数原始指标与条件真假、前序整理平台支撑/压力和实际破位阈值、按优先级排列的决策路径，以及战略/战术/最终仓位上限。原有策略条件与仓位参数不变。完整明细也保存在 output/market_regime.json 的 index_features、rule_inputs、decision_trace 等字段。
+
+无需联网获取行情即可查看规则或实际计算函数源码：
+
+```bash
+python market_regime_v2.py --show-rules
+python market_regime_v2.py --show-rule-source
+```
+
+规则表与分类共用实际执行顺序，首个满足的规则生效；打印中的小数可能四舍五入，判断使用未舍入值。旧外部评分仍仅供诊断。
+
 # V2.2 数据源修复（实验版）
 
 Colab 新版推荐直接运行 `python market_regime_v2.py`，不再默认执行旧外部评分。也可以运行 `python a_share_risk_engine.py --regime-only`。首次运行前执行 `python market_regime_v2.py --self-test`。无需 Drive。

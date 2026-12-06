@@ -5,6 +5,9 @@ Research-only market exposure ceiling; NOT an order signal.
 from __future__ import annotations
 import argparse
 import inspect
+import html
+import io
+from contextlib import redirect_stdout
 import os
 import json
 import math
@@ -200,7 +203,7 @@ def em_minute(symbol, day):
     return fn(symbol=symbol, period="1", start_date=date+" 09:30:00", end_date=date+" 15:00:00")
 
 
-def fetch_index(key, symbol, mode, day, last, cal, diagnostics, enable_em=False):
+def fetch_index(key, symbol, mode, day, last, cal, diagnostics, enable_em=False, histories=None):
     start = last - pd.Timedelta(days=3650)
     daily_attempts = diagnostics.setdefault("daily", [])
     minute_attempts = diagnostics.setdefault("minute", [])
@@ -219,6 +222,8 @@ def fetch_index(key, symbol, mode, day, last, cal, diagnostics, enable_em=False)
     if enable_em:
         candidates.append(("Eastmoney:turnover", lambda: prepare(em_daily(symbol,start,last), "turnover")))
     (history,d), daily_source = first_valid(candidates, lambda v:v, daily_attempts)
+    if histories is not None:
+        histories[key] = history
     diagnostics["daily_source"] = daily_source
     diagnostics["activity_kind"] = "volume_proxy" if "volume_proxy" in daily_source else "turnover"
     quote = None
@@ -250,7 +255,7 @@ def monthly_context(history, quote, last, day, cal):
         dea = dif.ewm(span=9, adjust=False).mean()
         gap = dif-dea
         live = bool(quote or pd.Timestamp(cal.next_session(last)).month == last.month)
-        return {'status': 'PROVISIONAL' if live else 'COMPLETED_MONTH', 'gap': float(gap.iloc[-1]), 'prior_gap': float(gap.iloc[-2]), 'bearish': bool(gap.iloc[-1]<0), 'as_of': str(c.index[-1].date())}
+        return {'status': 'PROVISIONAL' if live else 'COMPLETED_MONTH', 'dif': float(dif.iloc[-1]), 'dea': float(dea.iloc[-1]), 'gap': float(gap.iloc[-1]), 'prior_gap': float(gap.iloc[-2]), 'bearish': bool(gap.iloc[-1]<0), 'as_of': str(c.index[-1].date())}
     except Exception as exc:
         return {'status': 'UNAVAILABLE', 'reason': str(exc)}
 
@@ -313,6 +318,7 @@ def index_features(d, quote):
     broken = bool(prior["pause"] and price < prior["support"]-.15*prior["atr"])
     breakout = bool(prior["pause"] and price > prior["resistance"]+.15*prior["atr"])
     return {"price": price, "previous_close": previous, "atr14_previous": a,
+            "ma5": float(series.tail(5).mean()), "ma10": float(series.tail(10).mean()),
             "ma20": ma20, "ma60": ma60, "ma20_5d_ago": ma20_prev, "trend_checks": trend_checks,
             "previous_setup": prior, "break_threshold": prior["support"]-.15*prior["atr"],
             "breakout_threshold": prior["resistance"]+.15*prior["atr"],
@@ -438,14 +444,180 @@ def print_calculation_rules(report=None, source=False):
             print(inspect.getsource(fn))
 
 
+def apply_position_limits(result, f):
+    """Shared by live calculation and historical replay; no parameter changes."""
+    available = [v["monthly_macd"] for v in f.values()
+                 if v["monthly_macd"].get("status") != "UNAVAILABLE"]
+    bearish = sum(m.get("bearish", False) for m in available)
+    strategic = 20 if len(available) < len(SYMBOLS) or bearish >= 2 else TRIAL_CAP
+    result["strategic_cap_pct"] = strategic
+    result["strategic_rule_inputs"] = {"monthly_available": len(available),
+                                      "monthly_bearish": bearish, "required": len(SYMBOLS)}
+    result["market_position_cap_pct"] = min(result["market_position_cap_pct"], strategic)
+    return result
+
+
+def replay_history(histories, cal, last, count=20):
+    """Close-of-session reconstruction, using only rows dated <= each session.
+    Uses today's downloaded historical series, not archived point-in-time vintages.
+    No live quotes, later prices, account state or additional network calls.
+    """
+    sessions = pd.DatetimeIndex(cal.sessions_in_range(last-pd.Timedelta(days=90), last)).tz_localize(None).normalize()[-count:]
+    rows = []
+    for day in sessions:
+        row = {"date": str(day.date()), "market_regime": "DATA_FREEZE",
+               "market_position_cap_pct": None, "signal_status": "HISTORICAL_RECONSTRUCTION"}
+        try:
+            f = {}
+            for key in SYMBOLS:
+                h = histories[key].loc[:day]
+                d = validate_history(h, cal, day)
+                v = index_features(d, None)
+                v["monthly_macd"] = monthly_context(h, None, day, day, cal)
+                f[key] = v
+                row[key+"_close"] = v["price"]
+                row[key+"_change_pct"] = v["change_pct"]
+            result = apply_position_limits(classify(f), f)
+            selected = next(t for t in result["decision_trace"] if t["selected"])
+            row.update({k: result[k] for k in ("market_regime", "trend_score",
+                       "tactical_cap_pct", "strategic_cap_pct", "market_position_cap_pct",
+                       "exhaustion_evidence_count", "early_distribution_count", "healthy_pause_count",
+                       "small_cap_divergence", "strategic_rule_inputs")})
+            row.update(down=result["rule_inputs"]["down"], shock=result["rule_inputs"]["shock"],
+                       broken=result["rule_inputs"]["broken"], pause=result["rule_inputs"]["pause"],
+                       breakout=result["rule_inputs"]["breakout"], selected_rule=selected["condition"],
+                       state_cn=selected["description"], decision_priority=selected["priority"])
+        except Exception as exc:
+            row.update(error=str(exc), state_cn="数据不足")
+        rows.append(row)
+    return rows
+
+
+INDEX_CN = {"SSE":"上证指数", "CSI300":"沪深300", "CSI1000":"中证1000"}
+
+def report_tables(report):
+    """All display tables use report values, not re-evaluated rounded thresholds."""
+    def yn(v):
+        return "是" if v is True else "否" if v is False else "—"
+    def number(v):
+        return round(v,4) if isinstance(v, float) else v
+    features = report.get("index_features", {})
+    trace = report.get("decision_trace", [])
+    selected = next((t for t in trace if t["selected"]), {})
+    summary = pd.DataFrame([
+        ("版本",report.get("engine_version")), ("运行模式",report.get("mode")),
+        ("计算时间",report.get("calculated_at")), ("预期完整交易日",report.get("expected_completed_session")),
+        ("数据质量",report.get("data_quality")), ("市场状态",report.get("market_regime")),
+        ("命中规则",selected.get("description")), ("趋势分",report.get("trend_score")),
+        ("战术上限%",report.get("tactical_cap_pct")), ("战略上限%",report.get("strategic_cap_pct")),
+        ("最终研究上限%",report.get("market_position_cap_pct")), ("正式开仓授权",yn(report.get("allow_new_position"))),
+        ("全市场宽度已验证",yn(report.get("breadth_verified"))), ("实时行情时间",report.get("quote_at")),
+        ("实时信号有效截止",report.get("valid_until"))], columns=["项目","结果"])
+    index_rows=[]; trend_rows=[]; monthly_rows=[]; setup_rows=[]; check_rows=[]; break_rows=[]; source_rows=[]
+    for key,v in features.items():
+        name=INDEX_CN.get(key,key)
+        index_rows.append(dict(zip(["指数","交易日","行情时间","价格","昨收","当日涨跌%","5日涨跌%","20日收盘回撤%","ATR14","变化/ATR","MA5(展示)","MA10(展示)","MA20","MA60","5日前MA20"],
+            [name,v.get("completed_session"),v.get("quote_at") or "日线",v["price"],v["previous_close"],v["change_pct"],v["return_5d_pct"],v["drawdown_20d_pct"],v["atr14_previous"],v["change_atr"],v["ma5"],v["ma10"],v["ma20"],v["ma60"],v["ma20_5d_ago"]])))
+        trend_rows.append({"指数":name, **{label:yn(v["trend_checks"][k]) for k,label in
+            [("price_gt_ma20","价格>MA20"),("price_gt_ma60","价格>MA60"),("ma20_gt_ma60","MA20>MA60"),("ma20_gt_ma20_5d_ago","MA20向上")]},
+            "票数":v["trend_votes"],"弱势下跌":yn(v["change_atr"]<=-.6),
+            "剧烈下跌":yn(v["change_atr"]<=-1.5 and v["change_pct"]<=-1.5)})
+        m=v["monthly_macd"]
+        monthly_rows.append({"指数":name,"状态":m.get("status"),"日期":m.get("as_of"),"DIF":m.get("dif"),"DEA":m.get("dea"),
+                             "DIF-DEA":m.get("gap"),"上月差值":m.get("prior_gap"),"空头":yn(m.get("bearish")),"异常":m.get("reason")})
+        for label,k in [("最新3日","setup_completed"),("最新2日","early_setup"),("前序3日","previous_setup")]:
+            p=v[k]
+            setup_rows.append({"指数":name,"窗口":label,"反弹%":p["rebound_pct"],"反弹/ATR":p["rebound_atr"],"近高点":yn(p["near_peak"]),
+                "净进展/ATR":p["progress_atr"],"收盘区间/ATR":p["range_atr"],"活跃度比":p["volume_ratio"],"活跃度口径":v.get("activity_kind"),
+                "CLV":", ".join(f"{x:.3f}" for x in p["clv_values"]),"弱收盘数":p["weak_closes"],"整理":yn(p["pause"]),"衰竭":yn(p["distribution"]),"良性":yn(p["healthy"])})
+            for group,label2 in [("pause_checks","整理"),("distribution_checks","衰竭"),("healthy_checks","良性")]:
+                check_rows.append({"指数":name,"窗口":label,"规则组":label2,
+                    "逐条件实际真假":"；".join(f"{k}={yn(b)}" for k,b in p[group].items())})
+        p=v["previous_setup"]
+        break_rows.append({"指数":name,"前序参照日":v["setup_reference_session"],"前序整理成立":yn(p["pause"]),"支撑":p["support"],"压力":p["resistance"],
+                           "参照ATR":p["atr"],"破位阈值":v["break_threshold"],"突破阈值":v["breakout_threshold"],"实际价格":v["price"],
+                           "破位":yn(v["prior_pause_break"]),"突破":yn(v["prior_pause_breakout"])})
+    for key,d in report.get("source_diagnostics",{}).items():
+        for kind in ("daily","minute"):
+            for a in d.get(kind,[]):
+                source_rows.append({"指数":INDEX_CN.get(key,key),"类型":kind,"来源":a.get("source"),"状态":a.get("status"),
+                                    "实际采用":yn(a.get("source")==d.get(kind+"_source")),"原因":a.get("reason"),"指数总耗时秒":report.get("fetch_seconds",{}).get(key)})
+    decision = pd.DataFrame([{"优先级":t["priority"],"市场状态":t["description"],"规则":t["condition"],"条件成立":yn(t["condition_true"]),
+                              "是否选中":"选中" if t["selected"] else "—","战术上限%":t["cap_pct"]} for t in trace])
+    inputs = pd.DataFrame([{"变量":k,"实际值":v} for k,v in report.get("rule_inputs",{}).items()])
+    caps = pd.DataFrame([{"变量":k,"实际值":v} for k,v in report.get("strategic_rule_inputs",{}).items()])
+    replay = pd.DataFrame(report.get("history_replay",[]))
+    if not replay.empty:
+        cols = {"date":"日期","state_cn":"市场状态","trend_score":"趋势分","SSE_change_pct":"上证涨跌%","CSI300_change_pct":"沪深300涨跌%","CSI1000_change_pct":"中证1000涨跌%",
+                "down":"弱势数","shock":"剧跌数","pause":"整理数","early_distribution_count":"2日衰竭数","exhaustion_evidence_count":"3日衰竭数",
+                "healthy_pause_count":"良性数","broken":"破位数","breakout":"突破数","small_cap_divergence":"大小盘背离","tactical_cap_pct":"战术%",
+                "strategic_cap_pct":"战略%","market_position_cap_pct":"最终上限%","selected_rule":"命中条件","error":"异常"}
+        replay = replay.reindex(columns=list(cols)).rename(columns=cols)
+    formula = [
+        ("趋势分","100×三个指数趋势票总数/12；每指数4票"),
+        ("ATR14","最近14日TR算术均值；TR=max(H-L,|H-昨收|,|L-昨收|)"),
+        ("弱势 / 剧跌","价格变化/前序ATR <= -0.6；剧跌 <= -1.5 且涨跌幅<=-1.5%"),
+        ("整理候选","前12日最低收盘至锚点反弹>=3 ATR且>=2%；锚点距最高收盘<=1 ATR；净变化绝对值<=0.8 ATR，收盘区间<=1.8 ATR"),
+        ("活跃度比","整理期日均成交额或同源成交量 / 整理前20日均值"),
+        ("CLV","(收盘-最低)/(最高-最低)，零振幅记0.5；CLV<0.35为弱收盘"),
+        ("衰竭","整理成立，活跃度比>=1.15，弱收盘数>=ceil(窗口×2/3)"),
+        ("良性","整理成立，活跃度比<=0.85，弱收盘数<=floor(窗口/3)，净变化>=-0.4 ATR"),
+        ("破位/突破","前序3日整理成立，价格<支撑-0.15 ATR或价格>压力+0.15 ATR"),
+        ("大小盘背离","中证1000五日收益<min(0,上证五日收益-2个百分点)"),
+        ("风格分化","五日收益极差>=3个百分点且至少一个为正；不等于板块轮动"),
+        ("月线MACD","12/26/9 EMA，gap=DIF-DEA；至少两个空头或任一缺失，战略上限20%，否则30%"),
+        ("最终上限","min(战术,战略,试验上限30%)；正式开仓授权关闭"),
+        ("时效性","预期完整交易日，分钟时间差<=120秒，盘中年龄<=180秒"),
+    ]
+    dummy={"trend_votes":0,"change_atr":0,"change_pct":0,"prior_pause_break":False,"prior_pause_breakout":False,"return_5d_pct":0,
+           "setup_completed":{"pause":False,"distribution":False,"healthy":False}}
+    catalogue=classify({k:dummy for k in SYMBOLS})["decision_trace"]
+    rules=pd.DataFrame([{"优先级":t["priority"],"状态":t["description"],"代码":t["state"],"条件":t["condition"],
+                         "战术上限%":"趋势>=65时30，否则20" if t["state"]=="HEALTHY_CONSOLIDATION_CANDIDATE" else t["cap_pct"]} for t in catalogue])
+    errors=pd.DataFrame([{"项目":k,"原因":v} for k,v in report.get("errors",{}).items()]+
+                        [{"项目":"说明","原因":v} for v in report.get("reasons",[])]+
+                        ([{"项目":"回放","原因":report["history_replay_error"]}] if report.get("history_replay_error") else []))
+    return [("01 市场环境摘要",summary),("02 核心指数行情及均线",pd.DataFrame(index_rows)),("03 趋势四票及下跌判定",pd.DataFrame(trend_rows)),
+            ("04 月线MACD",pd.DataFrame(monthly_rows)),("05 反弹衰竭与良性整理",pd.DataFrame(setup_rows)),("06 整理各条件真假",pd.DataFrame(check_rows)),
+            ("07 支撑、压力与破位",pd.DataFrame(break_rows)),("08 决策变量",inputs),("09 决策路径（首条满足生效）",decision),
+            ("10 战略仓位变量",caps),("11 最近20个完整交易日回放",replay),("12 数据来源与耗时",pd.DataFrame(source_rows)),
+            ("13 计算公式与参数",pd.DataFrame(formula,columns=["指标","计算规则"])),("14 完整市场状态规则",rules),("15 数据异常与限制",errors)]
+
+
+def calculation_source():
+    return "\n\n".join(inspect.getsource(fn) for fn in
+        (session_context, validate_history, minute_quote, atr, setup, index_features, monthly_context, classify, apply_position_limits, replay_history, evaluate))
+
+
+def write_structured_report(report):
+    tables=report_tables(report)
+    parts=["<style>.regime-report{font:14px Arial,sans-serif;line-height:1.5}.regime-report h3{margin-top:24px}.regime-report table{border-collapse:collapse;white-space:nowrap;font-size:13px}.regime-report th,.regime-report td{padding:6px 10px;border:1px solid #b6bec9;text-align:left}.regime-report th{background:#e9edf3;color:#202733}.regime-report .scroll{overflow-x:auto;max-width:100%}.regime-report pre{white-space:pre;overflow:auto;padding:12px;border:1px solid #aab3c0;max-height:500px}</style>",
+           '<div class="regime-report"><h2>A股市场环境 V2.3 研究报告</h2><p>回放使用当前下载的历史日线重建各日收盘状态，不是当日存档；未使用之后日期的行情，不代表盘中信号或已成交收益。收盘信号最早在数据发布后可用。MA5/MA10仅展示。</p>']
+    for title,df in tables:
+        print("\n=== "+title+" ===")
+        print("无可用数据" if df.empty else df.to_string(index=False, na_rep="—", float_format=lambda x:f"{x:.4f}"))
+        parts.append("<h3>"+html.escape(title)+"</h3>")
+        parts.append("<p>无可用数据</p>" if df.empty else '<div class="scroll">'+df.to_html(index=False,escape=True,na_rep="—",float_format=lambda x:f"{x:.4f}")+"</div>")
+    source=calculation_source()
+    print("\n=== 实际计算函数源码（默认打印） ===\n"+source)
+    parts.append("<h3>16 实际计算函数源码（默认展开）</h3><pre>"+html.escape(source)+"</pre></div>")
+    path=OUT.with_name("market_regime_report.html")
+    path.write_text("".join(parts),encoding="utf-8")
+    pd.DataFrame(report.get("history_replay",[])).to_csv(OUT.with_name("market_regime_replay_20d.csv"),index=False,encoding="utf-8-sig")
+    OUT.with_name("market_regime_calculation_source.py.txt").write_text(source,encoding="utf-8")
+    print("结构化报告:",path)
+
+
 def evaluate(no_live=False):
     started = now_cn()
-    report = {"engine_version": "2.2.1-experimental", "research_only": True,
+    report = {"engine_version": "2.3-experimental", "research_only": True,
               "started_at": started.isoformat(), "market_regime": "DATA_FREEZE",
               "market_position_cap_pct": None, "allow_new_position": False,
               "market_allows_new_risk": False, "data_quality": "UNVERIFIED",
               "sector_opportunity_score": None, "breadth_verified": False,
               "reasons": [], "index_features": {}}
+    histories = {}
+    cal = last = None
     try:
         if no_live:
             raise ValueError("offline run cannot verify current data")
@@ -461,7 +633,7 @@ def evaluate(no_live=False):
             t = time.monotonic()
             try:
                 diagnostics[key] = {}
-                d, q, monthly = fetch_index(key, symbol, mode, day, last, cal, diagnostics[key], enable_em)
+                d, q, monthly = fetch_index(key, symbol, mode, day, last, cal, diagnostics[key], enable_em, histories)
                 v = index_features(d, q)
                 v['monthly_macd'] = monthly
                 v['daily_source'] = diagnostics[key]['daily_source']
@@ -491,14 +663,7 @@ def evaluate(no_live=False):
                 raise ValueError("quotes expired during calculation")
             report["quote_at"] = min(stamps).isoformat()
             report["valid_until"] = (min(stamps)+pd.Timedelta(seconds=MAX_QUOTE_AGE_SEC)).isoformat() if mode == "INTRADAY" else None
-        report.update(classify(f))
-        monthly = [v["monthly_macd"] for v in f.values()]
-        available = [m for m in monthly if m.get("status") != "UNAVAILABLE"]
-        # Slow trend may lower a ceiling; it cannot cancel fast risk or force zero.
-        strategic_cap = 20 if len(available) < len(SYMBOLS) or sum(m.get("bearish", False) for m in available) >= 2 else TRIAL_CAP
-        report["strategic_cap_pct"] = strategic_cap
-        report["strategic_rule_inputs"] = {"monthly_available": len(available), "monthly_bearish": sum(m.get("bearish", False) for m in available), "required": len(SYMBOLS)}
-        report["market_position_cap_pct"] = min(report["market_position_cap_pct"], strategic_cap)
+        report.update(apply_position_limits(classify(f), f))
         state = report["market_regime"]
         report["data_quality"] = "INDEX_MINUTE_TIMESTAMP_CHECKED" if stamps else "EXPECTED_DAILY_SESSION_PRESENT"
         report["signal_status"] = "PROVISIONAL" if stamps else "DAILY_DATE_CHECKED"
@@ -515,11 +680,17 @@ def evaluate(no_live=False):
                       allow_new_position=False, market_allows_new_risk=False, data_quality="UNVERIFIED")
         report["reasons"].append(str(exc))
     report["calculated_at"] = now_cn().isoformat()
+    report["history_replay"] = []
+    if cal is not None and last is not None:
+        try:
+            report["history_replay"] = replay_history(histories, cal, last)
+        except Exception as exc:
+            report["history_replay_error"] = str(exc)
+    report["replay_note"] = "Current-vintage daily reconstruction, no intraday or actual historical orders."
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    print("\n=== Market Regime V2.2.1 (experimental; index-only risk ceiling) ===")
-    print(json.dumps({k:v for k,v in report.items() if k not in {"index_features", "decision_trace", "rule_inputs"}}, ensure_ascii=False, indent=2))
-    print_calculation_rules(report)
+    print("\n=== Market Regime V2.3 (experimental; index-only risk ceiling) ===")
+    write_structured_report(report)
     print(f"Full details: {OUT}")
     return report
 
@@ -573,6 +744,22 @@ def self_test():
     heavy.loc[idx[-3:],"high"] = heavy.loc[idx[-3:],"close"]+1.5
     assert setup(heavy)["distribution"]
     assert index_features(quiet, {"price":105., "quote_at":"2024-06-03T10:00:00+08:00"})["prior_pause_break"]
+    # Replay test: complete synthetic sessions, no use of later dates, same live rules.
+    dates = pd.DatetimeIndex(cal.sessions_in_range(pd.Timestamp("2018-01-02"), pd.Timestamp("2024-06-03"))).tz_localize(None).normalize()
+    c = np.linspace(100, 200, len(dates))
+    hist = pd.DataFrame({"open":c,"high":c+1,"low":c-1,"close":c,"amount":100.}, index=dates)
+    histories = {k:hist.copy() for k in SYMBOLS}
+    rows = replay_history(histories, cal, dates[-1])
+    assert len(rows)==20 and all(row["market_regime"]!="DATA_FREEZE" for row in rows), rows
+    f = {k:index_features(validate_history(hist,cal,dates[-1]),None) for k in SYMBOLS}
+    for v in f.values():
+        v["monthly_macd"]=monthly_context(hist,None,dates[-1],dates[-1],cal)
+    assert rows[-1]["market_position_cap_pct"]==apply_position_limits(classify(f),f)["market_position_cap_pct"]
+    earlier=replay_history(histories,cal,dates[-2])[-1]
+    for h in histories.values():
+        h.loc[dates[-1],["open","high","low","close"]]=[1000,1001,999,1000]
+    assert replay_history(histories,cal,dates[-2])[-1]==earlier
+    assert "def replay_history(" in calculation_source()
     print("Synthetic tests passed (not a backtest).")
 
 

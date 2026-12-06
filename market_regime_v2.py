@@ -591,7 +591,7 @@ def report_tables(report):
     selected = next((t for t in trace if t["selected"]), {})
     summary = pd.DataFrame([
         ("版本",report.get("engine_version")), ("运行模式",report.get("mode")),
-        ("计算时间",report.get("calculated_at")), ("预期完整交易日",report.get("expected_completed_session")),
+        ("计算时间",report.get("calculated_at")), ("报告发布时间",report.get("published_at")), ("预期完整交易日",report.get("expected_completed_session")),
         ("数据质量",report.get("data_quality")), ("市场状态",report.get("market_regime")),
         ("命中规则",selected.get("description")), ("趋势分",report.get("trend_score")),
         ("战术上限%",report.get("tactical_cap_pct")), ("战略上限%",report.get("strategic_cap_pct")),
@@ -792,6 +792,19 @@ def evaluate(no_live=False):
         except Exception as exc:
             report["history_replay_error"] = str(exc)
     report["replay_note"] = "Current-vintage daily reconstruction, no intraday or actual historical orders."
+    published=now_cn()
+    report["published_at"]=published.isoformat()
+    if report["market_regime"]!="DATA_FREEZE":
+        expired=bool(report.get("valid_until") and published>local_time(report["valid_until"]))
+        changed=session_context(published,cal)!=(mode,day,last)
+        if expired or changed:
+            report["pre_expiry_state"]=report["market_regime"]
+            report["pre_expiry_cap_pct"]=report["market_position_cap_pct"]
+            report.update(market_regime="DATA_FREEZE",market_position_cap_pct=None,
+                          allow_new_position=False,market_allows_new_risk=False,data_quality="UNVERIFIED",
+                          signal_status="EXPIRED_BEFORE_PUBLICATION")
+            report["reasons"].append("Current signal expired or session changed during historical replay; decision trace is diagnostic only. Rerun.")
+
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     print("\n=== Market Regime V2.4 (experimental; index-only risk ceiling) ===")

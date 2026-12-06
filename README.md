@@ -1,3 +1,13 @@
+# V2.2 数据源修复（实验版）
+
+Colab 新版推荐直接运行 `python market_regime_v2.py`，不再默认执行旧外部评分。也可以运行 `python a_share_risk_engine.py --regime-only`。首次运行前执行 `python market_regime_v2.py --self-test`。无需 Drive。
+
+- 日线优先 BaoStock（真实成交额）；失败后回退 Sina/Yahoo（成交量代理），要求完整 OHLC、正值成交活跃度和预期交易日。来源与口径记录在 source_diagnostics，不混拼两种成交口径。
+- 盘中优先新浪分钟数据，兼容新旧 API 名称；校验交易日、时间和跨指数同步。免费分钟接口可能不可用，失败时 DATA_FREEZE，不用昨日数据冒充实时。
+- 默认不访问东方财富行情。恢复后可显式设置 ASHARE_ENABLE_EASTMONEY=1。开启不保证可用。
+- 旧评分为可选研究诊断，不覆盖新版结论。全市场宽度、真实板块持续性及历史回测尚未完成；正式开仓授权始终为 false。
+- requirements 已限制 NumPy <2.5、python-dateutil <3。建议隔离环境，不要在 Colab 内核原地升级。
+
 # A股市场环境 V2.1（实验版）
 
 原 Colab 一键运行脚本无需改动、无需挂载 Drive。原入口 `python a_share_risk_engine.py` 会先生成新模型 `output/market_regime.json`，再输出旧外部风险诊断。旧 buy/sell 分及动作不是新模型交易许可。也可单独运行：

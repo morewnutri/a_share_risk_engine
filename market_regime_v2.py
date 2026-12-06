@@ -4,6 +4,7 @@ Research-only market exposure ceiling; NOT an order signal.
 """
 from __future__ import annotations
 import argparse
+import inspect
 import os
 import json
 import math
@@ -282,6 +283,11 @@ def setup(d, pause_days=3):
     distribution = bool(pause and volume_ratio >= 1.15 and weak_closes >= math.ceil(pause_days*2/3))
     healthy = bool(pause and volume_ratio <= .85 and weak_closes <= math.floor(pause_days/3) and progress >= -.4)
     return {"pause_days": pause_days, "pause": pause, "distribution": distribution, "healthy": healthy,
+            "anchor_close": anchor, "base_close_12": base, "near_peak": bool(near_peak),
+            "clv_values": [float(x) for x in clv],
+            "pause_checks": {"rebound_atr_ge_3": bool(rebound >= 3), "rebound_pct_ge_2": bool((anchor/base-1) >= .02), "near_peak": bool(near_peak), "abs_progress_atr_le_0_8": bool(abs(progress) <= .8), "close_band_atr_le_1_8": bool(band <= 1.8)},
+            "distribution_checks": {"pause": pause, "activity_ratio_ge_1_15": bool(volume_ratio >= 1.15), "weak_closes_ge_required": bool(weak_closes >= math.ceil(pause_days*2/3))},
+            "healthy_checks": {"pause": pause, "activity_ratio_le_0_85": bool(volume_ratio <= .85), "weak_closes_le_allowed": bool(weak_closes <= math.floor(pause_days/3)), "progress_atr_ge_minus_0_4": bool(progress >= -.4)},
             "rebound_atr": round(rebound, 3), "rebound_pct": round((anchor/base-1)*100, 3),
             "progress_atr": round(progress, 3), "range_atr": round(band, 3),
             "volume_ratio": round(volume_ratio, 3), "weak_closes": weak_closes,
@@ -301,10 +307,18 @@ def index_features(d, quote):
     ma20 = float(series.tail(20).mean())
     ma60 = float(series.tail(60).mean())
     ma20_prev = float(series.iloc[:-5].tail(20).mean())
-    trend_votes = sum([price > ma20, price > ma60, ma20 > ma60, ma20 > ma20_prev])
+    trend_checks = {"price_gt_ma20": bool(price > ma20), "price_gt_ma60": bool(price > ma60),
+                    "ma20_gt_ma60": bool(ma20 > ma60), "ma20_gt_ma20_5d_ago": bool(ma20 > ma20_prev)}
+    trend_votes = sum(trend_checks.values())
     broken = bool(prior["pause"] and price < prior["support"]-.15*prior["atr"])
     breakout = bool(prior["pause"] and price > prior["resistance"]+.15*prior["atr"])
-    return {"price": price, "change_pct": (price/previous-1)*100,
+    return {"price": price, "previous_close": previous, "atr14_previous": a,
+            "ma20": ma20, "ma60": ma60, "ma20_5d_ago": ma20_prev, "trend_checks": trend_checks,
+            "previous_setup": prior, "break_threshold": prior["support"]-.15*prior["atr"],
+            "breakout_threshold": prior["resistance"]+.15*prior["atr"],
+            "completed_session": str(d.index[-1].date()),
+            "setup_reference_session": str(d.index[-1 if quote else -2].date()),
+            "change_pct": (price/previous-1)*100,
             "change_atr": (price-previous)/a, "trend_votes": int(trend_votes),
             "above_ma20": bool(price > ma20), "above_ma60": bool(price > ma60),
             "return_5d_pct": (price/float(series.iloc[-6])-1)*100,
@@ -336,38 +350,97 @@ def classify(f):
     reasons = [f"trend={trend:.1f}; down={down}/{n}; shock={shock}/{n}",
                f"pause={pause}; distribution={distribution}; healthy={healthy}; break={broken}; breakout={breakout}",
                f"style spread={spread:.2f}pp; style proxy is NOT sector persistence"]
-    if shock >= 2:
-        state, cap = "SYSTEMIC_SHOCK", 0
-    elif broken >= 2 or (broken >= 1 and down >= 2):
-        state, cap = "FAILED_PAUSE", 10
-    elif distribution >= 2 or (distribution >= 1 and pause >= 2 and down >= 2):
-        state, cap = "REBOUND_EXHAUSTION_WARNING", 10
-    elif early_distribution >= 2 or (distribution >= 1 and divergence):
-        state, cap = "EARLY_EXHAUSTION_WATCH", 15
-    elif breakout >= 2 and down == 0:
-        state, cap = "PAUSE_BREAKOUT_PROVISIONAL", 30
-    elif healthy >= 2 and down == 0 and not divergence:
-        state, cap = "HEALTHY_CONSOLIDATION_CANDIDATE", 30 if trend >= 65 else 20
-    elif pause >= 1:
-        state, cap = "PAUSE_UNRESOLVED", 15
-    elif trend < 35 and rotation_proxy:
-        state, cap = "BEAR_ROTATION_CANDIDATE", 20
-    elif trend < 35:
-        state, cap = "BEAR_BROAD_WEAKNESS", 10
-    elif trend < 65 or down >= 2:
-        state, cap = "MIXED_OR_REPAIR", 20
-    else:
-        state, cap = "TREND_POSITIVE", 30
+    # One ordered rule table drives both classification and the audit output.
+    rules = [
+        ("SYSTEMIC_SHOCK", "系统性下跌", "shock >= 2", shock >= 2, 0),
+        ("FAILED_PAUSE", "整理平台破位", "broken >= 2 or (broken >= 1 and down >= 2)", broken >= 2 or (broken >= 1 and down >= 2), 10),
+        ("REBOUND_EXHAUSTION_WARNING", "反弹衰竭警告", "distribution >= 2 or (distribution >= 1 and pause >= 2 and down >= 2)", distribution >= 2 or (distribution >= 1 and pause >= 2 and down >= 2), 10),
+        ("EARLY_EXHAUSTION_WATCH", "早期衰竭观察", "early_distribution >= 2 or (distribution >= 1 and divergence)", early_distribution >= 2 or (distribution >= 1 and divergence), 15),
+        ("PAUSE_BREAKOUT_PROVISIONAL", "整理突破候选", "breakout >= 2 and down == 0", breakout >= 2 and down == 0, 30),
+        ("HEALTHY_CONSOLIDATION_CANDIDATE", "良性整理候选", "healthy >= 2 and down == 0 and not divergence", healthy >= 2 and down == 0 and not divergence, 30 if trend >= 65 else 20),
+        ("PAUSE_UNRESOLVED", "整理方向未明", "pause >= 1", pause >= 1, 15),
+        ("BEAR_ROTATION_CANDIDATE", "弱市风格分化候选", "trend < 35 and rotation_proxy", trend < 35 and rotation_proxy, 20),
+        ("BEAR_BROAD_WEAKNESS", "指数普遍弱势", "trend < 35", trend < 35, 10),
+        ("MIXED_OR_REPAIR", "震荡或修复", "trend < 65 or down >= 2", trend < 65 or down >= 2, 20),
+        ("TREND_POSITIVE", "趋势向好", "otherwise", True, 30),
+    ]
+    state, _, _, _, cap = next(rule for rule in rules if rule[3])
+    trace = [{"priority": i+1, "state": name, "description": label, "condition": condition,
+              "condition_true": bool(matched), "selected": name == state, "cap_pct": ceiling}
+             for i, (name,label,condition,matched,ceiling) in enumerate(rules)]
+    inputs = {"trend": trend, "down": int(down), "shock": int(shock), "broken": int(broken),
+              "pause": int(pause), "distribution": int(distribution), "healthy": int(healthy),
+              "breakout": int(breakout), "early_distribution": int(early_distribution),
+              "divergence": bool(divergence), "rotation_proxy": bool(rotation_proxy), "spread_pp": spread}
     return {"market_regime": state, "trend_score": round(trend, 1),
+            "rule_inputs": inputs, "decision_trace": trace, "tactical_cap_pct": cap,
             "exhaustion_evidence_count": distribution, "early_distribution_count": early_distribution,
             "small_cap_divergence": bool(divergence), "healthy_pause_count": healthy,
             "style_dispersion_pp": round(spread, 3), "rotation_candidate": rotation_proxy,
             "market_position_cap_pct": min(cap, TRIAL_CAP), "reasons": reasons}
 
 
+def print_calculation_rules(report=None, source=False):
+    """Readable rules plus the actual values/branch trace; no network calls."""
+    print("\n========== 市场环境计算规则（研究版，非实盘授权） ==========")
+    print("数据：三个指数必须有预期交易日完整OHLC和正值成交活跃度；盘中分钟行情最长180秒，跨指数时间差最多120秒。")
+    print("趋势分 = 100 × 三指数满足条件总数 / 12；每指数4票：P>MA20、P>MA60、MA20>MA60、MA20>5个交易日前MA20。")
+    print("ATR14 = 最近14个交易日真实波幅算术平均；TR=max(H-L, |H-昨收|, |L-昨收|)。")
+    print("弱势下跌：当日变化/前序ATR14 <= -0.6；剧烈下跌：<= -1.5 ATR且当日跌幅<=-1.5%。")
+    print("整理候选（分别观察2/3个已完成日线）：之前12日最低收盘至整理前收盘反弹>=3 ATR且>=2%；整理前收盘距前12日最高收盘<=1 ATR；整理净变化绝对值<=0.8 ATR且收盘区间<=1.8 ATR。")
+    print("成交活跃度比 = 整理期日均成交额（或同源成交量）/整理前20日均值；CLV=(收盘-最低)/(最高-最低)，零振幅记0.5。")
+    print("衰竭：满足整理条件、活跃度比>=1.15，且CLV<0.35的天数>=ceil(整理天数*2/3)。")
+    print("良性整理候选：满足整理条件、活跃度比<=0.85，弱收盘天数<=floor(整理天数/3)，净变化>=-0.4 ATR。")
+    print("破位/突破：前序3日整理必须成立，当前价格<前序支撑-0.15 ATR或>前序压力+0.15 ATR；支撑/压力取整理期极值与整理前收盘的较小/较大值。")
+    print("大小盘背离：中证1000五日收益 < min(0, 上证五日收益-2个百分点)。风格分化候选：三指数五日收益极差>=3个百分点且至少一个为正；并非板块确认。")
+    print("月线：12/26/9 EMA；月线MACD gap=DIF-DEA；三指数中至少两个gap<0或任一月线缺失，战略上限20%，否则30%。")
+    print(f"最终研究上限=min(战术上限,战略上限,试验上限{TRIAL_CAP}%)；全市场宽度、板块持续性未验证，正式开仓授权始终关闭。")
+    # Generate the full rule catalogue from the same classifier, not a duplicate table.
+    dummy = {"trend_votes":0,"change_atr":0,"change_pct":0,"prior_pause_break":False,
+             "prior_pause_breakout":False,"return_5d_pct":0,
+             "setup_completed":{"pause":False,"distribution":False,"healthy":False}}
+    catalogue = classify({k:dummy for k in SYMBOLS})["decision_trace"]
+    print("\n--- 市场状态规则（由上至下，首个满足的规则生效） ---")
+    for t in catalogue:
+        cap = "20%或30%（趋势分>=65为30%）" if t["state"] == "HEALTHY_CONSOLIDATION_CANDIDATE" else f'{t["cap_pct"]}%'
+        print(f'{t["priority"]:02d}. {t["state"]} {t["description"]} | {t["condition"]} | {cap}')
+    print("变量：down=弱势指数数，shock=剧烈下跌指数数，broken=破位指数数，breakout=突破指数数，pause=3日整理指数数，distribution=3日衰竭数，early_distribution=2日衰竭数，healthy=3日良性整理数。")
+    if report is not None:
+        print("\n========== 本次逐指数计算明细 ==========")
+        for key, v in report.get("index_features", {}).items():
+            print(f'\n[{key}] 历史交易日={v["completed_session"]}, 行情时间={v.get("quote_at") or "日线"}, 来源={v.get("daily_source")}, 口径={v.get("activity_kind")}')
+            print(f'价格={v["price"]:.4f}, 昨收={v["previous_close"]:.4f}, ATR14={v["atr14_previous"]:.4f}, 当日变化={v["change_pct"]:.3f}%, 变化/ATR={v["change_atr"]:.3f}')
+            print(f'MA20={v["ma20"]:.4f}, MA60={v["ma60"]:.4f}, 五日前MA20={v["ma20_5d_ago"]:.4f}, 趋势票={v["trend_votes"]}/4')
+            print("趋势条件:", json.dumps(v["trend_checks"], ensure_ascii=False))
+            print(f'五日收益={v["return_5d_pct"]:.3f}%, 20日收盘回撤={v["drawdown_20d_pct"]:.3f}%')
+            for label, k in [("最新3日", "setup_completed"), ("最新2日","early_setup"), ("破位参照3日","previous_setup")]:
+                p = v[k]
+                print(f'{label}: 反弹={p["rebound_pct"]:.3f}%/{p["rebound_atr"]:.3f}ATR, 净进展={p["progress_atr"]:.3f}ATR, 收盘区间={p["range_atr"]:.3f}ATR, 活跃度比={p["volume_ratio"]:.3f}, 弱收盘天数={p["weak_closes"]}, 近高点={p["near_peak"]}')
+                print(f'  CLV={p["clv_values"]}; 整理={p["pause"]}; 衰竭={p["distribution"]}; 良性候选={p["healthy"]}')
+                for checks in ("pause_checks","distribution_checks","healthy_checks"):
+                    print(" ", checks, json.dumps(p[checks], ensure_ascii=False))
+            p = v["previous_setup"]
+            print(f'前序参照日={v["setup_reference_session"]}, 支撑={p["support"]:.4f}, 破位阈值={v["break_threshold"]:.4f}, 实际价格={v["price"]:.4f}, 破位={v["prior_pause_break"]}')
+            print(f'压力={p["resistance"]:.4f}, 突破阈值={v["breakout_threshold"]:.4f}, 突破={v["prior_pause_breakout"]}')
+            print("月线MACD:", json.dumps(v.get("monthly_macd"), ensure_ascii=False))
+        print("\n--- 实际决策路径 ---")
+        print(json.dumps(report.get("rule_inputs", {}), ensure_ascii=False))
+        for t in report.get("decision_trace", []):
+            status = "选中" if t["selected"] else ("满足但优先级较低" if t["condition_true"] else "不满足")
+            print(f'{t["priority"]:02d}. {t["description"]}: {status} | {t["condition"]}')
+        print("战略条件:", json.dumps(report.get("strategic_rule_inputs", {}), ensure_ascii=False))
+        print(f'最终状态={report.get("market_regime")}; 战术上限={report.get("tactical_cap_pct")}; 战略上限={report.get("strategic_cap_pct")}; 最终上限={report.get("market_position_cap_pct")}; 正式开仓许可={report.get("allow_new_position")}')
+        if report.get("errors"):
+            print("数据错误:", json.dumps(report["errors"], ensure_ascii=False))
+    if source:
+        print("\n========== 实际计算函数源码 ==========")
+        for fn in (session_context, validate_history, minute_quote, atr, setup, index_features, monthly_context, classify, evaluate):
+            print(inspect.getsource(fn))
+
+
 def evaluate(no_live=False):
     started = now_cn()
-    report = {"engine_version": "2.2-experimental", "research_only": True,
+    report = {"engine_version": "2.2.1-experimental", "research_only": True,
               "started_at": started.isoformat(), "market_regime": "DATA_FREEZE",
               "market_position_cap_pct": None, "allow_new_position": False,
               "market_allows_new_risk": False, "data_quality": "UNVERIFIED",
@@ -424,6 +497,7 @@ def evaluate(no_live=False):
         # Slow trend may lower a ceiling; it cannot cancel fast risk or force zero.
         strategic_cap = 20 if len(available) < len(SYMBOLS) or sum(m.get("bearish", False) for m in available) >= 2 else TRIAL_CAP
         report["strategic_cap_pct"] = strategic_cap
+        report["strategic_rule_inputs"] = {"monthly_available": len(available), "monthly_bearish": sum(m.get("bearish", False) for m in available), "required": len(SYMBOLS)}
         report["market_position_cap_pct"] = min(report["market_position_cap_pct"], strategic_cap)
         state = report["market_regime"]
         report["data_quality"] = "INDEX_MINUTE_TIMESTAMP_CHECKED" if stamps else "EXPECTED_DAILY_SESSION_PRESENT"
@@ -443,8 +517,9 @@ def evaluate(no_live=False):
     report["calculated_at"] = now_cn().isoformat()
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    print("\n=== Market Regime V2.2 (experimental; index-only risk ceiling) ===")
-    print(json.dumps({k:v for k,v in report.items() if k != "index_features"}, ensure_ascii=False, indent=2))
+    print("\n=== Market Regime V2.2.1 (experimental; index-only risk ceiling) ===")
+    print(json.dumps({k:v for k,v in report.items() if k not in {"index_features", "decision_trace", "rule_inputs"}}, ensure_ascii=False, indent=2))
+    print_calculation_rules(report)
     print(f"Full details: {OUT}")
     return report
 
@@ -476,7 +551,10 @@ def self_test():
         ({"pause":True}, "PAUSE_UNRESOLVED"),
         ({"broken":True}, "FAILED_PAUSE"),
         ({"delta":-2}, "SYSTEMIC_SHOCK")]:
-        assert classify({k:fake(**kwargs) for k in SYMBOLS})["market_regime"] == expected
+        result = classify({k:fake(**kwargs) for k in SYMBOLS})
+        assert result["market_regime"] == expected
+        assert [t["state"] for t in result["decision_trace"] if t["selected"]] == [expected]
+        assert next(t for t in result["decision_trace"] if t["condition_true"])["state"] == expected
     attempts = []
     def fail():
         raise ValueError("provider unavailable")
@@ -500,7 +578,14 @@ def self_test():
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--show-rules", action="store_true", help="Print calculation rules without fetching data")
+    p.add_argument("--show-rule-source", action="store_true", help="Print rules and actual calculation function source, no network")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--no-live", action="store_true")
     args = p.parse_args()
-    self_test() if args.self_test else evaluate(args.no_live)
+    if args.show_rules or args.show_rule_source:
+        print_calculation_rules(source=args.show_rule_source)
+    elif args.self_test:
+        self_test()
+    else:
+        evaluate(args.no_live)

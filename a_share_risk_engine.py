@@ -1996,6 +1996,10 @@ def main():
     if args.show_calibration_notes:
         print(calibration_notes())
         return
+    # V2 is the experimental market exposure controller; legacy score is diagnostic only.
+    from market_regime_v2 import evaluate as evaluate_market_regime
+    evaluate_market_regime(no_live=args.no_live)
+    print('\\nLegacy external risk score follows; NOT a market entry authorization.')
     run(args.history_days, args.no_live)
 
 if __name__ == "__main__":

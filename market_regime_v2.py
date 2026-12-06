@@ -119,12 +119,13 @@ def minute_quote(raw, day, now, mode):
 
 def fetch_index(key, symbol, mode, day, last, cal):
     import akshare as ak
-    start = (last - pd.Timedelta(days=180)).strftime("%Y%m%d")
+    start = (last - pd.Timedelta(days=3650)).strftime("%Y%m%d")
     daily_fn = getattr(ak, "index_zh_hist_em", None) or getattr(ak, "index_zh_a_hist", None)
     if daily_fn is None:
         raise RuntimeError("AKShare daily index endpoint unavailable")
     raw = daily_fn(symbol=symbol, period="daily", start_date=start, end_date=last.strftime("%Y%m%d"))
-    d = validate_history(normalize_daily(raw), cal, last)
+    history = normalize_daily(raw).loc[:last]
+    d = validate_history(history, cal, last)
     quote = None
     if mode in {"INTRADAY", "MIDDAY", "CLOSE_PENDING"}:
         minute_fn = getattr(ak, "index_zh_hist_min_em", None) or getattr(ak, "index_zh_a_hist_min_em", None)
@@ -133,7 +134,30 @@ def fetch_index(key, symbol, mode, day, last, cal):
         date = day.strftime("%Y-%m-%d")
         raw_min = minute_fn(symbol=symbol, period="1", start_date=date+" 09:30:00", end_date=date+" 15:00:00")
         quote = minute_quote(raw_min, day, now_cn(), mode)
-    return d, quote
+    return d, quote, monthly_context(history, quote, last, day, cal)
+
+
+def monthly_context(history, quote, last, day, cal):
+    # Validate at least five years of sessions, without borrowing future closes.
+    try:
+        start = last - pd.DateOffset(years=5)
+        sessions = pd.DatetimeIndex(cal.sessions_in_range(start, last)).tz_localize(None).normalize()
+        c = history.close.reindex(sessions)
+        if len(c) < 1000 or c.isna().any() or (c <= 0).any():
+            raise ValueError('monthly history incomplete')
+        c = history.close.dropna().loc[:last]
+        if quote:
+            c = pd.concat([c, pd.Series([quote['price']], index=[day])])
+        m = c.groupby(c.index.to_period('M')).last()
+        if len(m) < 60:
+            raise ValueError('monthly EMA warmup insufficient')
+        dif = m.ewm(span=12, adjust=False).mean()-m.ewm(span=26, adjust=False).mean()
+        dea = dif.ewm(span=9, adjust=False).mean()
+        gap = dif-dea
+        live = bool(quote or pd.Timestamp(cal.next_session(last)).month == last.month)
+        return {'status': 'PROVISIONAL' if live else 'COMPLETED_MONTH', 'gap': float(gap.iloc[-1]), 'prior_gap': float(gap.iloc[-2]), 'bearish': bool(gap.iloc[-1]<0), 'as_of': str(c.index[-1].date())}
+    except Exception as exc:
+        return {'status': 'UNAVAILABLE', 'reason': str(exc)}
 
 
 def atr(d, n=14):
@@ -142,16 +166,16 @@ def atr(d, n=14):
     return float(tr.tail(n).mean())
 
 
-def setup(d):
-    """Only completed daily bars. Last three sessions are a candidate pause."""
+def setup(d, pause_days=3):
+    """Only completed daily bars. Candidate pause after a measurable rebound."""
     c = d.close
-    anchor = float(c.iloc[-4])
-    past = d.iloc[:-3]
+    anchor = float(c.iloc[-1-pause_days])
+    past = d.iloc[:-pause_days]
     a = atr(past)
     base = float(past.close.tail(12).min())
     rebound = (anchor-base)/a
     near_peak = anchor >= float(past.close.tail(12).max())-a
-    recent = d.tail(3)
+    recent = d.tail(pause_days)
     progress = (float(c.iloc[-1])-anchor)/a
     band = (max(anchor, float(recent.close.max()))-min(anchor, float(recent.close.min())))/a
     volume_ratio = float(recent.amount.mean()/past.amount.tail(20).mean())
@@ -161,9 +185,9 @@ def setup(d):
     high = max(anchor, float(recent.high.max()))
     pause = bool(rebound >= 3 and (anchor/base-1) >= .02 and near_peak and abs(progress) <= .8 and band <= 1.8)
     # A quiet pause and a heavy-volume failed advance are different hypotheses.
-    distribution = bool(pause and volume_ratio >= 1.15 and weak_closes >= 2)
-    healthy = bool(pause and volume_ratio <= .85 and weak_closes <= 1 and progress >= -.4)
-    return {"pause": pause, "distribution": distribution, "healthy": healthy,
+    distribution = bool(pause and volume_ratio >= 1.15 and weak_closes >= math.ceil(pause_days*2/3))
+    healthy = bool(pause and volume_ratio <= .85 and weak_closes <= math.floor(pause_days/3) and progress >= -.4)
+    return {"pause_days": pause_days, "pause": pause, "distribution": distribution, "healthy": healthy,
             "rebound_atr": round(rebound, 3), "rebound_pct": round((anchor/base-1)*100, 3),
             "progress_atr": round(progress, 3), "range_atr": round(band, 3),
             "volume_ratio": round(volume_ratio, 3), "weak_closes": weak_closes,
@@ -178,6 +202,7 @@ def index_features(d, quote):
     # Use the completed setup as of yesterday to test today's break.
     prior = setup(d if quote else d.iloc[:-1])
     current = setup(d)
+    early = setup(d, 2)
     series = pd.concat([c, pd.Series([price])], ignore_index=True) if quote else c.reset_index(drop=True)
     ma20 = float(series.tail(20).mean())
     ma60 = float(series.tail(60).mean())
@@ -190,7 +215,7 @@ def index_features(d, quote):
             "above_ma20": bool(price > ma20), "above_ma60": bool(price > ma60),
             "return_5d_pct": (price/float(series.iloc[-6])-1)*100,
             "drawdown_20d_pct": (price/float(series.tail(20).max())-1)*100,
-            "setup_completed": current, "prior_pause_break": broken,
+            "setup_completed": current, "early_setup": early, "prior_pause_break": broken,
             "prior_pause_breakout": breakout, "quote_at": quote["quote_at"] if quote else None}
 
 
@@ -210,6 +235,10 @@ def classify(f):
     breakout = sum(v["prior_pause_breakout"] for v in values)
     spread = max(v["return_5d_pct"] for v in values)-min(v["return_5d_pct"] for v in values)
     rotation_proxy = bool(spread >= 3 and max(v["return_5d_pct"] for v in values) > 0)
+    early_distribution = sum(v.get("early_setup", {}).get("distribution", False) for v in values)
+    # Weak smaller-cap performance while SSE holds up is cross-index divergence,
+    # not a verified stock-level breadth or sector observation.
+    divergence = f["CSI1000"]["return_5d_pct"] < min(0, f["SSE"]["return_5d_pct"]-2)
     reasons = [f"trend={trend:.1f}; down={down}/{n}; shock={shock}/{n}",
                f"pause={pause}; distribution={distribution}; healthy={healthy}; break={broken}; breakout={breakout}",
                f"style spread={spread:.2f}pp; style proxy is NOT sector persistence"]
@@ -219,9 +248,11 @@ def classify(f):
         state, cap = "FAILED_PAUSE", 10
     elif distribution >= 2 or (distribution >= 1 and pause >= 2 and down >= 2):
         state, cap = "REBOUND_EXHAUSTION_WARNING", 10
+    elif early_distribution >= 2 or (distribution >= 1 and divergence):
+        state, cap = "EARLY_EXHAUSTION_WATCH", 15
     elif breakout >= 2 and down == 0:
         state, cap = "PAUSE_BREAKOUT_PROVISIONAL", 30
-    elif healthy >= 2 and down == 0:
+    elif healthy >= 2 and down == 0 and not divergence:
         state, cap = "HEALTHY_CONSOLIDATION_CANDIDATE", 30 if trend >= 65 else 20
     elif pause >= 1:
         state, cap = "PAUSE_UNRESOLVED", 15
@@ -234,7 +265,8 @@ def classify(f):
     else:
         state, cap = "TREND_POSITIVE", 30
     return {"market_regime": state, "trend_score": round(trend, 1),
-            "exhaustion_evidence_count": distribution, "healthy_pause_count": healthy,
+            "exhaustion_evidence_count": distribution, "early_distribution_count": early_distribution,
+            "small_cap_divergence": bool(divergence), "healthy_pause_count": healthy,
             "style_dispersion_pp": round(spread, 3), "rotation_candidate": rotation_proxy,
             "market_position_cap_pct": min(cap, TRIAL_CAP), "reasons": reasons}
 
@@ -257,8 +289,10 @@ def evaluate(no_live=False):
             key, symbol = item
             t = time.monotonic()
             try:
-                d, q = fetch_index(key, symbol, mode, day, last, cal)
-                return key, index_features(d, q), None, round(time.monotonic()-t, 3)
+                d, q, monthly = fetch_index(key, symbol, mode, day, last, cal)
+                v = index_features(d, q)
+                v['monthly_macd'] = monthly
+                return key, v, None, round(time.monotonic()-t, 3)
             except Exception as exc:
                 return key, None, str(exc), round(time.monotonic()-t, 3)
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -282,11 +316,17 @@ def evaluate(no_live=False):
             report["quote_at"] = min(stamps).isoformat()
             report["valid_until"] = (min(stamps)+pd.Timedelta(seconds=MAX_QUOTE_AGE_SEC)).isoformat() if mode == "INTRADAY" else None
         report.update(classify(f))
+        monthly = [v["monthly_macd"] for v in f.values()]
+        available = [m for m in monthly if m.get("status") != "UNAVAILABLE"]
+        # Slow trend may lower a ceiling; it cannot cancel fast risk or force zero.
+        strategic_cap = 20 if len(available) < len(SYMBOLS) or sum(m.get("bearish", False) for m in available) >= 2 else TRIAL_CAP
+        report["strategic_cap_pct"] = strategic_cap
+        report["market_position_cap_pct"] = min(report["market_position_cap_pct"], strategic_cap)
         state = report["market_regime"]
         report["data_quality"] = "INDEX_MINUTE_TIMESTAMP_CHECKED" if stamps else "EXPECTED_DAILY_SESSION_PRESENT"
         report["signal_status"] = "PROVISIONAL" if stamps else "DAILY_DATE_CHECKED"
         blocked = {"SYSTEMIC_SHOCK", "FAILED_PAUSE", "REBOUND_EXHAUSTION_WARNING",
-                   "BEAR_BROAD_WEAKNESS", "PAUSE_UNRESOLVED", "BEAR_ROTATION_CANDIDATE"}
+                   "BEAR_BROAD_WEAKNESS", "PAUSE_UNRESOLVED", "BEAR_ROTATION_CANDIDATE", "EARLY_EXHAUSTION_WATCH"}
         report["market_allows_new_risk"] = bool(mode == "INTRADAY" and state not in blocked)
         report["requires_sector_confirmation"] = state == "BEAR_ROTATION_CANDIDATE"
         # Full-market breadth/sector feeds have no verified event timestamps yet.
@@ -294,6 +334,8 @@ def evaluate(no_live=False):
         report["allow_new_position"] = False
         report["reasons"].append("Index-only ceiling; verified market breadth and sector opportunity are not implemented. No order authorization.")
     except Exception as exc:
+        report.update(market_regime="DATA_FREEZE", market_position_cap_pct=None,
+                      allow_new_position=False, market_allows_new_risk=False, data_quality="UNVERIFIED")
         report["reasons"].append(str(exc))
     report["calculated_at"] = now_cn().isoformat()
     OUT.parent.mkdir(parents=True, exist_ok=True)

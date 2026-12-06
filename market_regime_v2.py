@@ -91,6 +91,8 @@ def minute_quote(raw, day, now, mode):
     if not {"时间", "收盘"}.issubset(raw.columns):
         raise ValueError("minute timestamp/close missing")
     d = raw[["时间", "收盘"]].copy()
+    if d.columns.has_duplicates:
+        raise ValueError("ambiguous minute columns")
     d["stamp"] = d["时间"].map(local_time)
     d["price"] = pd.to_numeric(d["收盘"], errors="coerce")
     d = d.dropna(subset=["stamp", "price"]).sort_values("stamp")
@@ -182,10 +184,10 @@ def em_daily(symbol, start, last):
 
 def sina_minute(symbol):
     import akshare as ak
-    fn = getattr(ak, "stock_zh_a_minute", None)
+    fn = getattr(ak, "stock_zh_a_hist_min_sina", None) or getattr(ak, "stock_zh_a_minute", None)
     if fn is None:
         raise RuntimeError("Sina minute endpoint unavailable")
-    return fn(symbol="sh"+symbol, period="1", adjust="").rename(columns={"day":"时间", "close":"收盘", "datetime":"时间"})
+    return fn(symbol="sh"+symbol, period="1", adjust="").rename(columns={"day":"时间", "close":"收盘", "datetime":"时间", "time":"时间"})
 
 
 def em_minute(symbol, day):

@@ -297,6 +297,45 @@ def setup(d, pause_days=3):
             "support": low, "resistance": high, "atr": a}
 
 
+def exhaustion_evidence(d):
+    """Multi-window, completed bars only. Do not require exact legacy pause geometry.
+    Equal evidence votes are hypotheses; no fitting to a particular date.
+    """
+    windows = []
+    for n in (2, 3, 5):
+        past, recent = d.iloc[:-n], d.tail(n)
+        anchor = float(past.close.iloc[-1])
+        a = atr(past)
+        base = float(past.close.tail(12).min())
+        if a <= 0 or base <= 0:
+            continue
+        rebound = (anchor-base)/a
+        progress = (float(recent.close.iloc[-1])-anchor)/a
+        near_peak = anchor >= float(past.close.tail(12).max())-a
+        # Broad context, separate from the strict legacy pause.
+        context = rebound >= 2 and anchor/base-1 >= .02 and near_peak
+        stalled = progress <= .5 and progress >= -1.5
+        activity = float(recent.amount.mean()/past.amount.tail(20).mean())
+        clv = ((recent.close-recent.low)/(recent.high-recent.low).replace(0,np.nan)).fillna(.5)
+        path = pd.concat([pd.Series([anchor]), recent.close.reset_index(drop=True)], ignore_index=True)
+        travelled = float(path.diff().abs().sum())
+        efficiency = (float(path.iloc[-1])-anchor)/travelled if travelled > 0 else 0.
+        # Evidence families: failed price progress, weak closes, active supply,
+        # downward displacement. Do not count multiple windows as independent.
+        votes = {"weak_close": bool(clv.mean() < .45),
+                 "active_stall": bool(activity >= 1.0 and efficiency <= .15),
+                 "lower_close": bool(progress < -.25)}
+        quiet = bool(activity <= .85 and clv.mean() >= .5 and progress >= -.4)
+        warning = bool(context and stalled and sum(votes.values()) >= 2 and not quiet)
+        windows.append({"days":n,"context":bool(context),"stalled":bool(stalled),
+                        "rebound_atr":float(rebound),"progress_atr":float(progress),
+                        "activity_ratio":activity,"mean_clv":float(clv.mean()),
+                        "efficiency":float(efficiency),"votes":votes,
+                        "vote_count":sum(votes.values()),"quiet":quiet,"warning":warning})
+    return {"warning":any(w["warning"] for w in windows),
+            "windows":windows}
+
+
 def index_features(d, quote):
     c = d.close
     price = float(quote["price"] if quote else c.iloc[-1])
@@ -306,6 +345,7 @@ def index_features(d, quote):
     prior = setup(d if quote else d.iloc[:-1])
     current = setup(d)
     early = setup(d, 2)
+    soft = exhaustion_evidence(d)
     series = pd.concat([c, pd.Series([price])], ignore_index=True) if quote else c.reset_index(drop=True)
     ma20 = float(series.tail(20).mean())
     ma60 = float(series.tail(60).mean())
@@ -327,11 +367,11 @@ def index_features(d, quote):
             "above_ma20": bool(price > ma20), "above_ma60": bool(price > ma60),
             "return_5d_pct": (price/float(series.iloc[-6])-1)*100,
             "drawdown_20d_pct": (price/float(series.tail(20).max())-1)*100,
-            "setup_completed": current, "early_setup": early, "prior_pause_break": broken,
+            "setup_completed": current, "early_setup": early, "soft_exhaustion": soft, "prior_pause_break": broken,
             "prior_pause_breakout": breakout, "quote_at": quote["quote_at"] if quote else None}
 
 
-def classify(f):
+def classify(f, legacy=False):
     """All numbers are initial research hypotheses, not calibrated probabilities."""
     values = list(f.values())
     n = len(values)
@@ -351,6 +391,9 @@ def classify(f):
     # Weak smaller-cap performance while SSE holds up is cross-index divergence,
     # not a verified stock-level breadth or sector observation.
     divergence = f["CSI1000"]["return_5d_pct"] < min(0, f["SSE"]["return_5d_pct"]-2)
+    soft_count = sum(v.get("soft_exhaustion", {}).get("warning", False) for v in values)
+    extreme_count = sum(v["change_pct"] <= -3.0 for v in values)
+    broad_stress = bool(extreme_count >= 1 and down >= 2)
     reasons = [f"trend={trend:.1f}; down={down}/{n}; shock={shock}/{n}",
                f"pause={pause}; distribution={distribution}; healthy={healthy}; break={broken}; breakout={breakout}",
                f"style spread={spread:.2f}pp; style proxy is NOT sector persistence"]
@@ -368,6 +411,13 @@ def classify(f):
         ("MIXED_OR_REPAIR", "震荡或修复", "trend < 65 or down >= 2", trend < 65 or down >= 2, 20),
         ("TREND_POSITIVE", "趋势向好", "otherwise", True, 30),
     ]
+    if not legacy:
+        # Preserve the old hard signals; independent risk evidence adds a warning tier.
+        rules.insert(1, ("BROAD_STRESS", "广泛下跌伴单指数极端跌幅", "extreme_count >= 1 and down >= 2", broad_stress, 10))
+        pos = next(i for i,r in enumerate(rules) if r[0] == "PAUSE_BREAKOUT_PROVISIONAL")
+        rules.insert(pos, ("SOFT_EXHAUSTION_WATCH", "多证据衰竭观察", "soft_count >= 2 or (soft_count >= 1 and divergence)", soft_count >= 2 or (soft_count >= 1 and divergence), 15))
+        rules = [(name,label,condition,matched,10 if name=="BEAR_ROTATION_CANDIDATE" else cap)
+                 for name,label,condition,matched,cap in rules]
     state, _, _, _, cap = next(rule for rule in rules if rule[3])
     trace = [{"priority": i+1, "state": name, "description": label, "condition": condition,
               "condition_true": bool(matched), "selected": name == state, "cap_pct": ceiling}
@@ -375,7 +425,8 @@ def classify(f):
     inputs = {"trend": trend, "down": int(down), "shock": int(shock), "broken": int(broken),
               "pause": int(pause), "distribution": int(distribution), "healthy": int(healthy),
               "breakout": int(breakout), "early_distribution": int(early_distribution),
-              "divergence": bool(divergence), "rotation_proxy": bool(rotation_proxy), "spread_pp": spread}
+              "divergence": bool(divergence), "rotation_proxy": bool(rotation_proxy), "spread_pp": spread,
+              "soft_count":int(soft_count), "extreme_count":int(extreme_count), "broad_stress":broad_stress}
     return {"market_regime": state, "trend_score": round(trend, 1),
             "rule_inputs": inputs, "decision_trace": trace, "tactical_cap_pct": cap,
             "exhaustion_evidence_count": distribution, "early_distribution_count": early_distribution,
@@ -396,6 +447,8 @@ def print_calculation_rules(report=None, source=False):
     print("衰竭：满足整理条件、活跃度比>=1.15，且CLV<0.35的天数>=ceil(整理天数*2/3)。")
     print("良性整理候选：满足整理条件、活跃度比<=0.85，弱收盘天数<=floor(整理天数/3)，净变化>=-0.4 ATR。")
     print("破位/突破：前序3日整理必须成立，当前价格<前序支撑-0.15 ATR或>前序压力+0.15 ATR；支撑/压力取整理期极值与整理前收盘的较小/较大值。")
+    print("多证据衰竭：2/3/5日窗口、反弹背景及推进停滞后，弱收盘/活跃不涨/收盘下移至少两项；缩量稳定排除；至少两指数或一指数加背离。")
+    print("广泛压力：单指数跌幅<=-3%且至少两指数弱势；上限10%。风格分化不单独增加上限。")
     print("大小盘背离：中证1000五日收益 < min(0, 上证五日收益-2个百分点)。风格分化候选：三指数五日收益极差>=3个百分点且至少一个为正；并非板块确认。")
     print("月线：12/26/9 EMA；月线MACD gap=DIF-DEA；三指数中至少两个gap<0或任一月线缺失，战略上限20%，否则30%。")
     print(f"最终研究上限=min(战术上限,战略上限,试验上限{TRIAL_CAP}%)；全市场宽度、板块持续性未验证，正式开仓授权始终关闭。")
@@ -459,7 +512,7 @@ def replay_history(histories, cal, last, count=20):
     Uses today's downloaded historical series, not archived point-in-time vintages.
     No live quotes, later prices, account state or additional network calls.
     """
-    sessions = pd.DatetimeIndex(cal.sessions_in_range(last-pd.Timedelta(days=90), last)).tz_localize(None).normalize()[-count:]
+    sessions = pd.DatetimeIndex(cal.sessions_in_range(last-pd.Timedelta(days=max(90,count*3)), last)).tz_localize(None).normalize()[-count:]
     rows = []
     for day in sessions:
         row = {"date": str(day.date()), "market_regime": "DATA_FREEZE",
@@ -475,6 +528,9 @@ def replay_history(histories, cal, last, count=20):
                 row[key+"_close"] = v["price"]
                 row[key+"_change_pct"] = v["change_pct"]
             result = apply_position_limits(classify(f), f)
+            old = apply_position_limits(classify(f, legacy=True), f)
+            row.update(legacy_state=old["market_regime"], legacy_cap_pct=old["market_position_cap_pct"],
+                       soft_count=result["rule_inputs"]["soft_count"], extreme_count=result["rule_inputs"]["extreme_count"])
             selected = next(t for t in result["decision_trace"] if t["selected"])
             row.update({k: result[k] for k in ("market_regime", "trend_score",
                        "tactical_cap_pct", "strategic_cap_pct", "market_position_cap_pct",
@@ -517,7 +573,7 @@ def report_tables(report):
                     "abs_progress_atr_le_0_8":"净进展绝对值≤0.8ATR", "close_band_atr_le_1_8":"收盘区间≤1.8ATR",
                     "pause":"整理成立", "activity_ratio_ge_1_15":"活跃度比≥1.15", "weak_closes_ge_required":"弱收盘数达标",
                     "activity_ratio_le_0_85":"活跃度比≤0.85", "weak_closes_le_allowed":"弱收盘数不超限", "progress_atr_ge_minus_0_4":"净进展≥-0.4ATR"}
-    index_rows=[]; trend_rows=[]; monthly_rows=[]; setup_rows=[]; check_rows=[]; break_rows=[]; source_rows=[]
+    index_rows=[]; trend_rows=[]; monthly_rows=[]; setup_rows=[]; check_rows=[]; break_rows=[]; source_rows=[]; soft_rows=[]
     for key,v in features.items():
         name=INDEX_CN.get(key,key)
         index_rows.append(dict(zip(["指数","交易日","行情时间","价格","昨收","当日涨跌%","5日涨跌%","20日收盘回撤%","ATR14","变化/ATR","MA5(展示)","MA10(展示)","MA20","MA60","5日前MA20"],
@@ -538,6 +594,12 @@ def report_tables(report):
                 for condition, matched in p[group].items():
                     check_rows.append({"指数":name,"窗口":label,"规则组":label2,
                         "条件":check_labels.get(condition,condition),"是否满足":yn(matched)})
+        for w in v.get("soft_exhaustion",{}).get("windows",[]):
+            soft_rows.append({"指数":name,"窗口":w["days"],"反弹背景":yn(w["context"]),"推进停滞":yn(w["stalled"]),
+                              "反弹/ATR":w["rebound_atr"],"净进展/ATR":w["progress_atr"],"活跃度比":w["activity_ratio"],
+                              "平均CLV":w["mean_clv"],"推进效率":w["efficiency"],"弱收盘":yn(w["votes"]["weak_close"]),
+                              "活跃却不涨":yn(w["votes"]["active_stall"]),"收盘下移":yn(w["votes"]["lower_close"]),
+                              "良性排除":yn(w["quiet"]),"警告":yn(w["warning"])})
         p=v["previous_setup"]
         break_rows.append({"指数":name,"前序参照日":v["setup_reference_session"],"前序整理成立":yn(p["pause"]),"支撑":p["support"],"压力":p["resistance"],
                            "参照ATR":p["atr"],"破位阈值":v["break_threshold"],"突破阈值":v["breakout_threshold"],"实际价格":v["price"],
@@ -557,7 +619,7 @@ def report_tables(report):
         cols = {"date":"日期","state_cn":"市场状态","trend_score":"趋势分","SSE_change_pct":"上证涨跌%","CSI300_change_pct":"沪深300涨跌%","CSI1000_change_pct":"中证1000涨跌%",
                 "down":"弱势数","shock":"剧跌数","pause":"整理数","early_distribution_count":"2日衰竭数","exhaustion_evidence_count":"3日衰竭数",
                 "healthy_pause_count":"良性数","broken":"破位数","breakout":"突破数","small_cap_divergence":"大小盘背离","tactical_cap_pct":"战术%",
-                "strategic_cap_pct":"战略%","market_position_cap_pct":"最终上限%","cap_change_pp":"上限变化百分点","state_changed":"状态变化","selected_rule":"命中条件","error":"异常"}
+                "strategic_cap_pct":"战略%","market_position_cap_pct":"最终上限%","legacy_state":"V2.3状态","legacy_cap_pct":"V2.3上限%","soft_count":"多证据预警数","extreme_count":"极端跌幅数","cap_change_pp":"上限变化百分点","state_changed":"状态变化","selected_rule":"命中条件","error":"异常"}
         replay = replay.reindex(columns=list(cols)).rename(columns=cols)
     formula = [
         ("趋势分","100×三个指数趋势票总数/12；每指数4票"),
@@ -570,7 +632,9 @@ def report_tables(report):
         ("良性","整理成立，活跃度比<=0.85，弱收盘数<=floor(窗口/3)，净变化>=-0.4 ATR"),
         ("破位/突破","前序3日整理成立，价格<支撑-0.15 ATR或价格>压力+0.15 ATR"),
         ("大小盘背离","中证1000五日收益<min(0,上证五日收益-2个百分点)"),
-        ("风格分化","五日收益极差>=3个百分点且至少一个为正；不等于板块轮动"),
+        ("风格分化","五日收益极差>=3个百分点且至少一个为正；无已验证板块证据不再提高10%弱市上限"),
+        ("多证据衰竭","2/3/5日窗口：前12日反弹>=2ATR且>=2%，锚点近高点；净进展在[-1.5,0.5]ATR；平均CLV<0.45、活跃度>=1且推进效率<=0.15、净进展<-0.25ATR三项中至少两项；缩量稳定排除；跨指数确认"),
+        ("广泛压力","单指数跌幅<=-3%且至少两个指数弱势；研究上限10%，不等同系统性熔断"),
         ("月线MACD","12/26/9 EMA，gap=DIF-DEA；至少两个空头或任一缺失，战略上限20%，否则30%"),
         ("最终上限","min(战术,战略,试验上限30%)；正式开仓授权关闭"),
         ("时效性","预期完整交易日，分钟时间差<=120秒，盘中年龄<=180秒"),
@@ -584,7 +648,7 @@ def report_tables(report):
                         [{"项目":"说明","原因":v} for v in report.get("reasons",[])]+
                         ([{"项目":"回放","原因":report["history_replay_error"]}] if report.get("history_replay_error") else []))
     return [("01 市场环境摘要",summary),("02 核心指数行情及均线",pd.DataFrame(index_rows)),("03 趋势四票及下跌判定",pd.DataFrame(trend_rows)),
-            ("04 月线MACD",pd.DataFrame(monthly_rows)),("05 反弹衰竭与良性整理",pd.DataFrame(setup_rows)),("06 整理各条件真假",pd.DataFrame(check_rows)),
+            ("04 月线MACD",pd.DataFrame(monthly_rows)),("05 反弹衰竭与良性整理",pd.DataFrame(setup_rows)),("06 整理各条件真假",pd.DataFrame(check_rows)),("06B 多窗口衰竭证据",pd.DataFrame(soft_rows)),
             ("07 支撑、压力与破位",pd.DataFrame(break_rows)),("08 决策变量",inputs),("09 决策路径（首条满足生效）",decision),
             ("10 战略仓位变量",caps),("11 最近20个完整交易日回放",replay),("12 数据来源与耗时",pd.DataFrame(source_rows)),
             ("13 计算公式与参数",pd.DataFrame(formula,columns=["指标","计算规则"])),("14 完整市场状态规则",rules),("15 数据异常与限制",errors)]
@@ -592,13 +656,13 @@ def report_tables(report):
 
 def calculation_source():
     return "\n\n".join(inspect.getsource(fn) for fn in
-        (session_context, validate_history, minute_quote, atr, setup, index_features, monthly_context, classify, apply_position_limits, replay_history, evaluate))
+        (session_context, validate_history, minute_quote, atr, setup, exhaustion_evidence, index_features, monthly_context, classify, apply_position_limits, replay_history, evaluate))
 
 
 def write_structured_report(report):
     tables=report_tables(report)
     parts=["<style>.regime-report{font:14px Arial,sans-serif;line-height:1.5}.regime-report h3{margin-top:24px}.regime-report table{border-collapse:collapse;white-space:nowrap;font-size:13px}.regime-report th,.regime-report td{padding:6px 10px;border:1px solid #b6bec9;text-align:left}.regime-report th{background:#e9edf3;color:#202733}.regime-report .scroll{overflow-x:auto;max-width:100%}.regime-report pre{white-space:pre;overflow:auto;padding:12px;border:1px solid #aab3c0;max-height:500px}</style>",
-           '<div class="regime-report"><h2>A股市场环境 V2.3 研究报告</h2><p>回放使用当前下载的历史日线重建各日收盘状态，不是当日存档；未使用之后日期的行情，不代表盘中信号或已成交收益。收盘信号最早在数据发布后可用。MA5/MA10仅展示。</p>']
+           '<div class="regime-report"><h2>A股市场环境 V2.4 研究报告</h2><p>回放使用当前下载的历史日线重建各日收盘状态，不是当日存档；未使用之后日期的行情，不代表盘中信号或已成交收益。收盘信号最早在数据发布后可用。MA5/MA10仅展示。</p>']
     for title,df in tables:
         print("\n=== "+title+" ===")
         print("无可用数据" if df.empty else df.to_string(index=False, na_rep="—", float_format=lambda x:f"{x:.4f}"))
@@ -616,7 +680,7 @@ def write_structured_report(report):
 
 def evaluate(no_live=False):
     started = now_cn()
-    report = {"engine_version": "2.3-experimental", "research_only": True,
+    report = {"engine_version": "2.4-experimental", "research_only": True,
               "started_at": started.isoformat(), "market_regime": "DATA_FREEZE",
               "market_position_cap_pct": None, "allow_new_position": False,
               "market_allows_new_risk": False, "data_quality": "UNVERIFIED",
@@ -674,7 +738,7 @@ def evaluate(no_live=False):
         report["data_quality"] = "INDEX_MINUTE_TIMESTAMP_CHECKED" if stamps else "EXPECTED_DAILY_SESSION_PRESENT"
         report["signal_status"] = "PROVISIONAL" if stamps else "DAILY_DATE_CHECKED"
         blocked = {"SYSTEMIC_SHOCK", "FAILED_PAUSE", "REBOUND_EXHAUSTION_WARNING",
-                   "BEAR_BROAD_WEAKNESS", "PAUSE_UNRESOLVED", "BEAR_ROTATION_CANDIDATE", "EARLY_EXHAUSTION_WATCH"}
+                   "BEAR_BROAD_WEAKNESS", "PAUSE_UNRESOLVED", "BEAR_ROTATION_CANDIDATE", "EARLY_EXHAUSTION_WATCH", "BROAD_STRESS", "SOFT_EXHAUSTION_WATCH"}
         report["market_allows_new_risk"] = bool(mode == "INTRADAY" and state not in blocked)
         report["requires_sector_confirmation"] = state == "BEAR_ROTATION_CANDIDATE"
         # Full-market breadth/sector feeds have no verified event timestamps yet.
@@ -695,7 +759,7 @@ def evaluate(no_live=False):
     report["replay_note"] = "Current-vintage daily reconstruction, no intraday or actual historical orders."
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    print("\n=== Market Regime V2.3 (experimental; index-only risk ceiling) ===")
+    print("\n=== Market Regime V2.4 (experimental; index-only risk ceiling) ===")
     write_structured_report(report)
     print(f"Full details: {OUT}")
     return report
@@ -732,6 +796,15 @@ def self_test():
         assert result["market_regime"] == expected
         assert [t["state"] for t in result["decision_trace"] if t["selected"]] == [expected]
         assert next(t for t in result["decision_trace"] if t["condition_true"])["state"] == expected
+    ff={k:fake() for k in SYMBOLS}
+    ff["CSI1000"].update(change_pct=-4,change_atr=-1.1)
+    ff["CSI300"].update(change_pct=-1,change_atr=-.7)
+    assert classify(ff)["market_regime"]=="BROAD_STRESS"
+    ff={k:fake() for k in SYMBOLS}
+    for k in ("SSE","CSI300"):
+        ff[k]["soft_exhaustion"]={"warning":True}
+    assert classify(ff)["market_regime"]=="SOFT_EXHAUSTION_WATCH"
+    assert classify(ff,legacy=True)["market_regime"]=="TREND_POSITIVE"
     attempts = []
     def fail():
         raise ValueError("provider unavailable")
@@ -745,6 +818,7 @@ def self_test():
     quiet.loc[idx[-3:],"amount"] = 70.
     quiet.loc[idx[-3:],"high"] = quiet.loc[idx[-3:],"close"]+.2
     assert setup(quiet)["healthy"]
+    assert not exhaustion_evidence(quiet)["warning"]
     heavy = frame.copy()
     heavy.loc[idx[-3:],"amount"] = 150.
     heavy.loc[idx[-3:],"high"] = heavy.loc[idx[-3:],"close"]+1.5

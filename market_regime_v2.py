@@ -6,8 +6,6 @@ from __future__ import annotations
 import argparse
 import inspect
 import html
-import io
-from contextlib import redirect_stdout
 import os
 import json
 import math
@@ -440,8 +438,7 @@ def print_calculation_rules(report=None, source=False):
             print("数据错误:", json.dumps(report["errors"], ensure_ascii=False))
     if source:
         print("\n========== 实际计算函数源码 ==========")
-        for fn in (session_context, validate_history, minute_quote, atr, setup, index_features, monthly_context, classify, evaluate):
-            print(inspect.getsource(fn))
+        print(calculation_source())
 
 
 def apply_position_limits(result, f):
@@ -489,6 +486,11 @@ def replay_history(histories, cal, last, count=20):
                        state_cn=selected["description"], decision_priority=selected["priority"])
         except Exception as exc:
             row.update(error=str(exc), state_cn="数据不足")
+        if rows:
+            prev = rows[-1]
+            old_cap, new_cap = prev.get("market_position_cap_pct"), row.get("market_position_cap_pct")
+            row["cap_change_pp"] = new_cap-old_cap if old_cap is not None and new_cap is not None else None
+            row["state_changed"] = row["market_regime"] != prev["market_regime"]
         rows.append(row)
     return rows
 
@@ -499,8 +501,6 @@ def report_tables(report):
     """All display tables use report values, not re-evaluated rounded thresholds."""
     def yn(v):
         return "是" if v is True else "否" if v is False else "—"
-    def number(v):
-        return round(v,4) if isinstance(v, float) else v
     features = report.get("index_features", {})
     trace = report.get("decision_trace", [])
     selected = next((t for t in trace if t["selected"]), {})
@@ -513,6 +513,10 @@ def report_tables(report):
         ("最终研究上限%",report.get("market_position_cap_pct")), ("正式开仓授权",yn(report.get("allow_new_position"))),
         ("全市场宽度已验证",yn(report.get("breadth_verified"))), ("实时行情时间",report.get("quote_at")),
         ("实时信号有效截止",report.get("valid_until"))], columns=["项目","结果"])
+    check_labels = {"rebound_atr_ge_3":"反弹≥3ATR", "rebound_pct_ge_2":"反弹≥2%", "near_peak":"锚点近高点",
+                    "abs_progress_atr_le_0_8":"净进展绝对值≤0.8ATR", "close_band_atr_le_1_8":"收盘区间≤1.8ATR",
+                    "pause":"整理成立", "activity_ratio_ge_1_15":"活跃度比≥1.15", "weak_closes_ge_required":"弱收盘数达标",
+                    "activity_ratio_le_0_85":"活跃度比≤0.85", "weak_closes_le_allowed":"弱收盘数不超限", "progress_atr_ge_minus_0_4":"净进展≥-0.4ATR"}
     index_rows=[]; trend_rows=[]; monthly_rows=[]; setup_rows=[]; check_rows=[]; break_rows=[]; source_rows=[]
     for key,v in features.items():
         name=INDEX_CN.get(key,key)
@@ -531,8 +535,9 @@ def report_tables(report):
                 "净进展/ATR":p["progress_atr"],"收盘区间/ATR":p["range_atr"],"活跃度比":p["volume_ratio"],"活跃度口径":v.get("activity_kind"),
                 "CLV":", ".join(f"{x:.3f}" for x in p["clv_values"]),"弱收盘数":p["weak_closes"],"整理":yn(p["pause"]),"衰竭":yn(p["distribution"]),"良性":yn(p["healthy"])})
             for group,label2 in [("pause_checks","整理"),("distribution_checks","衰竭"),("healthy_checks","良性")]:
-                check_rows.append({"指数":name,"窗口":label,"规则组":label2,
-                    "逐条件实际真假":"；".join(f"{k}={yn(b)}" for k,b in p[group].items())})
+                for condition, matched in p[group].items():
+                    check_rows.append({"指数":name,"窗口":label,"规则组":label2,
+                        "条件":check_labels.get(condition,condition),"是否满足":yn(matched)})
         p=v["previous_setup"]
         break_rows.append({"指数":name,"前序参照日":v["setup_reference_session"],"前序整理成立":yn(p["pause"]),"支撑":p["support"],"压力":p["resistance"],
                            "参照ATR":p["atr"],"破位阈值":v["break_threshold"],"突破阈值":v["breakout_threshold"],"实际价格":v["price"],
@@ -544,14 +549,15 @@ def report_tables(report):
                                     "实际采用":yn(a.get("source")==d.get(kind+"_source")),"原因":a.get("reason"),"指数总耗时秒":report.get("fetch_seconds",{}).get(key)})
     decision = pd.DataFrame([{"优先级":t["priority"],"市场状态":t["description"],"规则":t["condition"],"条件成立":yn(t["condition_true"]),
                               "是否选中":"选中" if t["selected"] else "—","战术上限%":t["cap_pct"]} for t in trace])
-    inputs = pd.DataFrame([{"变量":k,"实际值":v} for k,v in report.get("rule_inputs",{}).items()])
+    input_labels={"trend":"趋势分","down":"弱势指数数","shock":"剧烈下跌指数数","broken":"破位指数数","pause":"三日整理数","distribution":"三日衰竭数","healthy":"良性整理数","breakout":"突破数","early_distribution":"两日衰竭数","divergence":"大小盘背离","rotation_proxy":"风格分化候选","spread_pp":"五日收益极差(百分点)"}
+    inputs = pd.DataFrame([{"变量":k,"含义":input_labels.get(k,k),"实际值":v} for k,v in report.get("rule_inputs",{}).items()])
     caps = pd.DataFrame([{"变量":k,"实际值":v} for k,v in report.get("strategic_rule_inputs",{}).items()])
     replay = pd.DataFrame(report.get("history_replay",[]))
     if not replay.empty:
         cols = {"date":"日期","state_cn":"市场状态","trend_score":"趋势分","SSE_change_pct":"上证涨跌%","CSI300_change_pct":"沪深300涨跌%","CSI1000_change_pct":"中证1000涨跌%",
                 "down":"弱势数","shock":"剧跌数","pause":"整理数","early_distribution_count":"2日衰竭数","exhaustion_evidence_count":"3日衰竭数",
                 "healthy_pause_count":"良性数","broken":"破位数","breakout":"突破数","small_cap_divergence":"大小盘背离","tactical_cap_pct":"战术%",
-                "strategic_cap_pct":"战略%","market_position_cap_pct":"最终上限%","selected_rule":"命中条件","error":"异常"}
+                "strategic_cap_pct":"战略%","market_position_cap_pct":"最终上限%","cap_change_pp":"上限变化百分点","state_changed":"状态变化","selected_rule":"命中条件","error":"异常"}
         replay = replay.reindex(columns=list(cols)).rename(columns=cols)
     formula = [
         ("趋势分","100×三个指数趋势票总数/12；每指数4票"),
@@ -759,6 +765,9 @@ def self_test():
     for h in histories.values():
         h.loc[dates[-1],["open","high","low","close"]]=[1000,1001,999,1000]
     assert replay_history(histories,cal,dates[-2])[-1]==earlier
+    assert rows[-1]["cap_change_pp"] is not None
+    tables=report_tables(dict(apply_position_limits(classify(f),f),index_features=f,history_replay=rows))
+    assert any(title.startswith("11 ") and len(table)==20 for title,table in tables)
     assert "def replay_history(" in calculation_source()
     print("Synthetic tests passed (not a backtest).")
 

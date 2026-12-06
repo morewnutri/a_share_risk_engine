@@ -1,3 +1,22 @@
+# V2.3 结构化报告与20交易日回放（实验版）
+
+推荐在 Google Colab 将 [colab_market_regime.py](colab_market_regime.py) 全部复制到一个单元格运行。它自动更新 main、复用独立虚拟环境、执行并显示 self-test，最后直接渲染完整 HTML 表格。计算函数源码默认展开，不需要另外设置开关。无需 Google Drive。旧宏观诊断可选 RUN_LEGACY=True，默认关闭。
+
+运行：
+```bash
+python market_regime_v2.py --self-test
+python market_regime_v2.py
+```
+
+输出：
+- output/market_regime.json：全部逐指数数据、决策条件、20日回放。
+- output/market_regime_report.html：中文结构化表格及实际计算函数源码。
+- output/market_regime_replay_20d.csv：最近20个完整交易日的收盘状态、趋势、风险证据及仓位变化。
+- output/market_regime_calculation_source.py.txt：实际核心计算函数源码。
+- output/market_regime_console.log：Colab runner 捕获的完整控制台日志。
+
+回放复用本次历史数据，对每个历史交易日先截断数据再计算同一套分类和战略仓位规则。不会引入之后日期的收盘或当前盘中价格，不额外访问20轮行情接口。即使盘中分钟行情失败，已取得的历史仍可用于回放；历史不足的日期标记 DATA_FREEZE。回放用当前下载的历史数据重建，不保证供应商数据为历史时点原始版本；不是实际运行日志、盘中回测或收益回测。收盘信号需待行情发布后才能使用。仍然未验证全市场宽度、板块持续性和实盘执行；正式开仓授权关闭。策略阈值未改变，MA5/10仅展示。
+
 # V2.2.1 计算规则与决策审计
 
 每次正常运行自动打印中文计算规则、逐指数原始指标与条件真假、前序整理平台支撑/压力和实际破位阈值、按优先级排列的决策路径，以及战略/战术/最终仓位上限。原有策略条件与仓位参数不变。完整明细也保存在 output/market_regime.json 的 index_features、rule_inputs、decision_trace 等字段。

@@ -690,8 +690,8 @@ def calculation_source():
 
 def write_structured_report(report):
     tables=report_tables(report)
-    parts=["<style>.regime-report{font:14px Arial,sans-serif;line-height:1.5}.regime-report h3{margin-top:24px}.regime-report table{border-collapse:collapse;white-space:nowrap;font-size:13px}.regime-report th,.regime-report td{padding:6px 10px;border:1px solid #b6bec9;text-align:left}.regime-report th{background:#e9edf3;color:#202733}.regime-report .scroll{overflow-x:auto;max-width:100%}.regime-report pre{white-space:pre;overflow:auto;padding:12px;border:1px solid #aab3c0;max-height:500px}</style>",
-           '<div class="regime-report"><h2>A股市场环境 V2.4 研究报告</h2><p>回放使用当前下载的历史日线重建各日收盘状态，不是当日存档；未使用之后日期的行情，不代表盘中信号或已成交收益。收盘信号最早在数据发布后可用。MA5/MA10仅展示。</p>']
+    parts=["<style>.regime-report{font:14px Arial,sans-serif;line-height:1.5;background:#fff;color:#172033;color-scheme:light;padding:12px}.regime-report h3{margin-top:24px}.regime-report table{border-collapse:collapse;white-space:nowrap;font-size:13px}.regime-report th,.regime-report td{padding:6px 10px;border:1px solid #b6bec9;text-align:left;color:#172033 !important;background:#fff !important}.regime-report tbody tr:nth-child(even) td{background:#eef3f8 !important}.regime-report th{background:#24364b !important;color:#fff !important}.regime-report .scroll{overflow-x:auto;max-width:100%}.regime-report pre{white-space:pre;overflow:auto;padding:12px;border:1px solid #aab3c0;max-height:500px}</style>",
+           '<div class="regime-report"><h2>A股市场环境 V2.4.1 研究报告</h2><p>回放使用当前下载的历史日线重建各日收盘状态，不是当日存档；未使用之后日期的行情，不代表盘中信号或已成交收益。收盘信号最早在数据发布后可用。MA5/MA10仅展示。</p>']
     for title,df in tables:
         print("\n=== "+title+" ===")
         print("无可用数据" if df.empty else df.to_string(index=False, na_rep="—", float_format=lambda x:f"{x:.4f}"))
@@ -734,7 +734,7 @@ def read_sector_feedback(expected_session, now, path=None):
 
 def evaluate(no_live=False):
     started = now_cn()
-    report = {"engine_version": "2.4-experimental", "research_only": True,
+    report = {"engine_version": "2.4.1-experimental", "research_only": True,
               "started_at": started.isoformat(), "market_regime": "DATA_FREEZE",
               "market_position_cap_pct": None, "allow_new_position": False,
               "market_allows_new_risk": False, "data_quality": "UNVERIFIED",
@@ -831,7 +831,7 @@ def evaluate(no_live=False):
     report["sector_structure_feedback"] = read_sector_feedback(report.get("expected_completed_session"),now_cn())
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    print("\n=== Market Regime V2.4 (experimental; index-only risk ceiling) ===")
+    print("\n=== Market Regime V2.4.1 (experimental; index-only risk ceiling) ===")
     write_structured_report(report)
     print(f"Full details: {OUT}")
     return report
@@ -918,6 +918,19 @@ def self_test():
     tables=report_tables(dict(apply_position_limits(classify(f),f),index_features=f,history_replay=rows))
     assert any(title.startswith("11 ") and len(table)==20 for title,table in tables)
     assert "def replay_history(" in calculation_source()
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        p=Path(tmp)/"feedback.json"
+        stamp=now_cn()
+        payload={"schema_version":"4.0","scope":"CLOSE_ONLY_CURRENT_UNIVERSE","as_of":"2025-05-30",
+                 "generated_at":stamp.isoformat(),"risk_overlay_authorized":False,"trade_authorized":False,
+                 "latest":[{"date":"2025-05-30","kind":"industry","coverage":.9,"narrowing_watch":True}]}
+        p.write_text(json.dumps(payload),encoding="utf-8")
+        assert read_sector_feedback("2025-05-30",stamp,p)["status"]=="CLOSE_RESEARCH_ONLY"
+        assert read_sector_feedback("2025-05-29",stamp,p)["status"]=="REJECTED"
+        payload["trade_authorized"]=True
+        p.write_text(json.dumps(payload),encoding="utf-8")
+        assert read_sector_feedback("2025-05-30",stamp,p)["status"]=="REJECTED"
     print("Synthetic tests passed (not a backtest).")
 
 

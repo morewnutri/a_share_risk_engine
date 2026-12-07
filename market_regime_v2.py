@@ -679,13 +679,13 @@ def report_tables(report):
     return [("01 市场环境摘要",summary),("02 核心指数行情及均线",pd.DataFrame(index_rows)),("03 趋势四票及下跌判定",pd.DataFrame(trend_rows)),
             ("04 月线MACD",pd.DataFrame(monthly_rows)),("05 反弹衰竭与良性整理",pd.DataFrame(setup_rows)),("06 整理各条件真假",pd.DataFrame(check_rows)),("06B 多窗口衰竭证据",pd.DataFrame(soft_rows)),
             ("07 支撑、压力与破位",pd.DataFrame(break_rows)),("08 决策变量",inputs),("09 决策路径（首条满足生效）",decision),
-            ("10 战略仓位变量",caps),("11 最近20个完整交易日回放",replay),("11B 近120日固定规则对照（未来5日两指数跌2ATR；非收益回测）",pd.DataFrame(report.get("warning_validation",[]))),("12 数据来源与耗时",pd.DataFrame(source_rows)),
+            ("10 战略仓位变量",caps),("11 最近20个完整交易日回放",replay),("11B 近120日固定规则对照（未来5日两指数跌2ATR；非收益回测）",pd.DataFrame(report.get("warning_validation",[]))),("11C 板块结构反馈（独立研究，不改变仓位）",pd.DataFrame(report.get("sector_structure_feedback",{}).get("rows",[])) if report.get("sector_structure_feedback",{}).get("rows") else pd.DataFrame([{"状态":report.get("sector_structure_feedback",{}).get("status","UNAVAILABLE"),"说明":report.get("sector_structure_feedback",{}).get("note","先运行板块模块")}])),("12 数据来源与耗时",pd.DataFrame(source_rows)),
             ("13 计算公式与参数",pd.DataFrame(formula,columns=["指标","计算规则"])),("14 完整市场状态规则",rules),("15 数据异常与限制",errors)]
 
 
 def calculation_source():
     return "\n\n".join(inspect.getsource(fn) for fn in
-        (session_context, validate_history, minute_quote, atr, setup, exhaustion_evidence, index_features, monthly_context, classify, apply_position_limits, replay_history, compare_warning_models, evaluate))
+        (session_context, validate_history, minute_quote, atr, setup, exhaustion_evidence, index_features, monthly_context, classify, apply_position_limits, replay_history, compare_warning_models, read_sector_feedback, evaluate))
 
 
 def write_structured_report(report):
@@ -707,6 +707,29 @@ def write_structured_report(report):
     pd.DataFrame(report.get("warning_validation",[])).to_csv(OUT.with_name("market_regime_warning_comparison.csv"),index=False,encoding="utf-8-sig")
     OUT.with_name("market_regime_calculation_source.py.txt").write_text(source,encoding="utf-8")
     print("结构化报告:",path)
+
+
+def read_sector_feedback(expected_session, now, path=None):
+    """Read-only close structure overlay. Never changes an index risk ceiling."""
+    path=Path(path or os.getenv("ASHARE_SECTOR_FEEDBACK","/content/a-share-mainline-results/market_structure_feedback.json"))
+    result={"status":"UNAVAILABLE","note":"No current-session structural report; index ceiling unchanged","rows":[]}
+    if not path.is_file() or not expected_session:
+        return result
+    try:
+        data=json.loads(path.read_text(encoding="utf-8"))
+        if data.get("schema_version")!="4.0" or data.get("scope")!="CLOSE_ONLY_CURRENT_UNIVERSE" or data.get("as_of")!=expected_session:
+            raise ValueError("schema, scope or trading date mismatch")
+        stamp=local_time(data["generated_at"])
+        if stamp>now or (now-stamp).total_seconds()>86400*4:
+            raise ValueError("feedback time invalid or older than 4 days")
+        if data.get("risk_overlay_authorized") is not False or data.get("trade_authorized") is not False:
+            raise ValueError("unexpected permissions")
+        rows=[r for r in data.get("latest",[]) if r.get("date")==expected_session and r.get("kind") in ("industry","concept")]
+        if not rows: raise ValueError("no matching structure rows")
+        result.update(status="CLOSE_RESEARCH_ONLY",note="板块指数样本结构；非实时/非全A广度；不改变仓位",rows=rows,generated_at=data["generated_at"])
+    except Exception as exc:
+        result.update(status="REJECTED",note=str(exc))
+    return result
 
 
 def evaluate(no_live=False):
@@ -805,6 +828,7 @@ def evaluate(no_live=False):
                           signal_status="EXPIRED_BEFORE_PUBLICATION")
             report["reasons"].append("Current signal expired or session changed during historical replay; decision trace is diagnostic only. Rerun.")
 
+    report["sector_structure_feedback"] = read_sector_feedback(report.get("expected_completed_session"),now_cn())
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     print("\n=== Market Regime V2.4 (experimental; index-only risk ceiling) ===")
